@@ -1,0 +1,17 @@
+# VIMAS Phase 5E — Optional Isolated CPU Benchmark Dependencies
+#
+# Do NOT install into the main VIMAS backend .venv (which uses Python 3.15 and keeps
+# optional ML runtimes separate). Create a dedicated Python 3.12 virtual environment
+# on Fedora so prebuilt manylinux_x86_64 wheels are used cleanly:
+#
+#   /usr/bin/python3.12 -m venv ~/.venvs/vimas-phase5e-bench
+#   ~/.venvs/vimas-phase5e-bench/bin/pip install --upgrade pip
+#   ~/.venvs/vimas-phase5e-bench/bin/pip install -r scripts/ai/requirements-benchmark-cpu.txt
+#
+# Note: Only CPU ONNX Runtime ('onnxruntime') is included; do NOT install 'onnxruntime-gpu'.
+
+onnxruntime>=1.19,<2
+numpy>=1.26,<3
+opencv-python-headless>=4.10,<5
+psutil>=6,<8
+pyyaml>=6.0,<7

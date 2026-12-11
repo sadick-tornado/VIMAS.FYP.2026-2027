@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vimas-backend"
+version = "1.0.0"
+description = "Local computer-vision monitoring and alert system"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "sqlalchemy>=2.0,<3",
+  "alembic>=1.13,<2", "pydantic>=2.8,<3", "pydantic-settings>=2.4,<3",
+  "email-validator>=2.2,<3", "psycopg[binary]>=3.2,<4", "cryptography>=43,<46",
+  "python-multipart>=0.0.9", "opencv-python-headless>=4.10,<5", "psutil>=6,<8"
+]
+
+[project.optional-dependencies]
+vision = ["ultralytics>=8.3,<9", "numpy>=1.26,<3"]
+reports = ["reportlab>=4.2,<5"]
+test = ["pytest>=8,<9", "httpx>=0.27,<1"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

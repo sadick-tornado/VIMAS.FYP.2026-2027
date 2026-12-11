@@ -1,0 +1,1 @@
+"""VIMAS backend application package."""

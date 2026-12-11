@@ -1,0 +1,3 @@
+# Model weights
+
+Place compatible, legally obtained Ultralytics YOLO weights (for example a custom `best.pt`) in this directory. VIMAS does not bundle weights. In the app, register the path and load the model to validate it and inspect its actual class labels. Only train/use a model for classes it was trained to recognize; general COCO weights do not establish fire, snake, PPE, or other specialized detection capabilities. Keep private or proprietary weights out of source control.

@@ -1,0 +1,102 @@
+{
+  "schema_version": "1.0.0",
+  "example_only": true,
+  "dataset_name": "ILLUSTRATIVE_EXAMPLE_TEMPLATE_NOT_REAL_DATA",
+  "dataset_source": "PLACEHOLDER: Example structure only — replace video_path entries with actual locally stored recordings under /home/sadickgalole/datasets/vimas_fire_smoke_videos/.",
+  "collection_date": "2026-12-06",
+  "split": "calibration",
+  "annotation_notes": "Illustrative manifest demonstrating fire-only, smoke-only, mixed fire+smoke, and steam hard-negative timeline entries. Never treat example entries as real evaluation data.",
+  "videos": [
+    {
+      "clip_id": "EXAMPLE_CAL_FIRE_001",
+      "video_path": "calibration/fire/PLACEHOLDER_fire_outdoor_001.mp4",
+      "source_recording_id": "EXAMPLE_REC_A_001",
+      "source_group_id": "EXAMPLE_INCIDENT_GROUP_01",
+      "camera_id": "cam_yard_west",
+      "split": "calibration",
+      "scene_category": "fire",
+      "duration_seconds": 60.0,
+      "fps": 25.0,
+      "resolution": { "width": 1280, "height": 720 },
+      "capture_conditions": {
+        "lighting": "night",
+        "environment": "outdoor",
+        "distance": "medium",
+        "hard_negative_type": "none",
+        "notes": "PLACEHOLDER illustrative entry"
+      },
+      "ground_truth_events": [
+        {
+          "event_id": "EXAMPLE_EVT_FIRE_001",
+          "class_name": "fire",
+          "start_seconds": 12.0,
+          "end_seconds": 44.5,
+          "review_status": "verified",
+          "annotation_confidence": "high",
+          "notes": "PLACEHOLDER annotated visible flame onset at 12.0s and extinguishment at 44.5s"
+        }
+      ],
+      "notes": "PLACEHOLDER illustrative entry"
+    },
+    {
+      "clip_id": "EXAMPLE_CAL_BOTH_001",
+      "video_path": "calibration/both/PLACEHOLDER_smoke_and_fire_002.mp4",
+      "source_recording_id": "EXAMPLE_REC_B_002",
+      "source_group_id": "EXAMPLE_INCIDENT_GROUP_02",
+      "camera_id": "cam_warehouse_n2",
+      "split": "calibration",
+      "scene_category": "both",
+      "duration_seconds": 90.0,
+      "fps": 30.0,
+      "resolution": { "width": 1920, "height": 1080 },
+      "capture_conditions": {
+        "lighting": "day",
+        "environment": "indoor",
+        "distance": "far",
+        "hard_negative_type": "none",
+        "notes": "PLACEHOLDER illustrative mixed smoke-then-flame sequence"
+      },
+      "ground_truth_events": [
+        {
+          "event_id": "EXAMPLE_EVT_SMOKE_002",
+          "class_name": "smoke",
+          "start_seconds": 8.0,
+          "end_seconds": 75.0,
+          "review_status": "reviewed",
+          "annotation_confidence": "high",
+          "notes": "PLACEHOLDER visible plume before flame ignition"
+        },
+        {
+          "event_id": "EXAMPLE_EVT_FIRE_002",
+          "class_name": "fire",
+          "start_seconds": 26.5,
+          "end_seconds": 72.0,
+          "review_status": "reviewed",
+          "annotation_confidence": "high",
+          "notes": "PLACEHOLDER distinct class overlapping smoke interval is permitted"
+        }
+      ]
+    },
+    {
+      "clip_id": "EXAMPLE_CAL_HARDNEG_STEAM_001",
+      "video_path": "calibration/negative/PLACEHOLDER_boiler_steam_003.mp4",
+      "source_recording_id": "EXAMPLE_REC_C_003",
+      "source_group_id": "EXAMPLE_SITE_BOILER_01",
+      "camera_id": "cam_plant_east",
+      "split": "calibration",
+      "scene_category": "hard_negative",
+      "duration_seconds": 180.0,
+      "fps": 25.0,
+      "resolution": { "width": 1280, "height": 720 },
+      "capture_conditions": {
+        "lighting": "day",
+        "environment": "outdoor",
+        "distance": "medium",
+        "hard_negative_type": "steam",
+        "notes": "PLACEHOLDER ordinary steam exhaust vent with zero actual fire/smoke"
+      },
+      "ground_truth_events": [],
+      "notes": "PLACEHOLDER negative/hard-negative clip must have ground_truth_events=[]"
+    }
+  ]
+}

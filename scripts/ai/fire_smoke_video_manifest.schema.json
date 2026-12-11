@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vimas.local/schemas/fire_smoke_video_manifest.schema.json",
+  "title": "VIMAS Phase 5F Fire & Smoke Video Validation Manifest",
+  "description": "Machine-validated manifest schema for recorded fire, smoke, mixed, negative, and hard-negative video clips used in VIMAS Phase 5F temporal validation and calibration.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "dataset_name",
+    "dataset_source",
+    "split",
+    "videos"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "example_only": {
+      "type": "boolean",
+      "description": "Must be false (or omitted) for real evaluation manifests; true marks an illustrative template only."
+    },
+    "dataset_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "dataset_source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Provenance of the recordings (e.g., CCTV archive, public safe fire footage, synthetic/test-only)."
+    },
+    "collection_date": {
+      "type": "string",
+      "description": "ISO-8601 date or date range when videos were collected."
+    },
+    "split": {
+      "type": "string",
+      "enum": ["calibration", "test"],
+      "description": "Manifest split. Calibration and held-out test clips must never share source_recording_id or source_group_id."
+    },
+    "annotation_notes": {
+      "type": "string"
+    },
+    "videos": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/videoEntry"
+      }
+    }
+  },
+  "$defs": {
+    "videoEntry": {
+      "type": "object",
+      "required": [
+        "clip_id",
+        "video_path",
+        "source_recording_id",
+        "camera_id",
+        "split",
+        "scene_category",
+        "duration_seconds",
+        "fps",
+        "resolution",
+        "ground_truth_events"
+      ],
+      "properties": {
+        "clip_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "minLength": 1
+        },
+        "video_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute path or path relative to dataset_dir / manifest directory."
+        },
+        "video_sha256": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$",
+          "description": "Optional precomputed SHA-256 of the source video file; verified when supplied."
+        },
+        "source_recording_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identifier of the unsplit original video recording for anti-leakage grouping."
+        },
+        "source_group_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Incident/camera-cluster group ID shared by correlated views or segments; defaults to source_recording_id."
+        },
+        "camera_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Pseudonymous camera identifier."
+        },
+        "split": {
+          "type": "string",
+          "enum": ["calibration", "test"]
+        },
+        "scene_category": {
+          "type": "string",
+          "enum": ["fire", "smoke", "both", "negative", "hard_negative"]
+        },
+        "duration_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "fps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "resolution": {
+          "type": "object",
+          "required": ["width", "height"],
+          "properties": {
+            "width": { "type": "integer", "minimum": 16 },
+            "height": { "type": "integer", "minimum": 16 }
+          }
+        },
+        "capture_conditions": {
+          "type": "object",
+          "properties": {
+            "lighting": {
+              "type": "string",
+              "enum": ["day", "night", "dusk_dawn", "indoor_artificial", "mixed", "unknown"]
+            },
+            "environment": {
+              "type": "string",
+              "enum": ["indoor", "outdoor", "semi_outdoor", "unknown"]
+            },
+            "distance": {
+              "type": "string",
+              "enum": ["near", "medium", "far", "mixed", "unknown"]
+            },
+            "hard_negative_type": {
+              "type": "string",
+              "description": "e.g., steam, fog, dust, headlight_glare, welding_sparks, normal"
+            },
+            "weather": { "type": "string" },
+            "notes": { "type": "string" }
+          }
+        },
+        "ground_truth_events": {
+          "type": "array",
+          "description": "Manually reviewed ground-truth timeline events; must be empty [] for negative/hard_negative videos.",
+          "items": {
+            "$ref": "#/$defs/groundTruthEvent"
+          }
+        },
+        "frame_annotations": {
+          "type": "array",
+          "description": "Optional per-frame bounding-box ground truth for spatial inspection.",
+          "items": {
+            "type": "object",
+            "required": ["timestamp_seconds", "boxes"],
+            "properties": {
+              "frame_index": { "type": "integer", "minimum": 0 },
+              "timestamp_seconds": { "type": "number", "minimum": 0 },
+              "boxes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["class_name", "bbox_xyxy"],
+                  "properties": {
+                    "class_name": { "type": "string", "enum": ["fire", "smoke"] },
+                    "bbox_xyxy": {
+                      "type": "array",
+                      "minItems": 4,
+                      "maxItems": 4,
+                      "items": { "type": "number" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "groundTruthEvent": {
+      "type": "object",
+      "required": [
+        "event_id",
+        "class_name",
+        "start_seconds",
+        "end_seconds",
+        "review_status"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "class_name": {
+          "type": "string",
+          "enum": ["fire", "smoke"]
+        },
+        "start_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "review_status": {
+          "type": "string",
+          "enum": ["reviewed", "verified", "preliminary", "consensus"]
+        },
+        "annotation_confidence": {
+          "oneOf": [
+            { "type": "string", "enum": ["high", "medium", "low"] },
+            { "type": "number", "minimum": 0, "maximum": 1 }
+          ]
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

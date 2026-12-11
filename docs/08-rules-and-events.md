@@ -1,0 +1,9 @@
+# Rules, zones, events, and evidence
+
+A zone is associated with a camera and stores polygon vertices normalized to `[0,1]` in image coordinates. The SPA accepts JSON such as `[[0.1,0.1],[0.8,0.1],[0.8,0.8],[0.1,0.8]]`; verify coordinates against the camera image. The current UI edits polygon points as text rather than offering a visual drag editor.
+
+Rules are persistent and can target detector class names, camera IDs, a zone, severity, schedule, minimum confidence, and cooldown. The engine supports object-presence/restricted-zone checks, daily schedules with IANA timezones, basic line crossing when tracking IDs are available, and pairwise proximity when `conditions.class_a`, `conditions.class_b`, and a normalized `distance_threshold` are configured. Use `schedule` keys `timezone`, `days` (Python weekdays: Monday is 0), `start_time`, and `end_time`. Overnight ranges are supported. Proximity only relates to classes actually emitted by the loaded model; unattended-object/PPE behavior is not a built-in classifier.
+
+When an enabled rule triggers on a real YOLO output, VIMAS writes an annotated snapshot and persists an event with confidence, model path, detection metadata, timestamp, severity, and rule/camera references. A per-camera bounded sampled frame buffer is used to create a clip with pre-event frames and an approximate post-event window. This is a project implementation, not a certified evidentiary chain; confirm clip/player behavior with your codecs and hardware. Retention configuration is present, but an automatic scheduled retention deletion worker is not included in this release.
+
+Events support new, acknowledged, reviewed, resolved, and archived statuses. Seeded example events use `is_demo=true` and explicit `DEMO DATA` titles/explanations and are never produced by inference.

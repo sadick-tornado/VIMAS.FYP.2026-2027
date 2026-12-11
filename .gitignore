@@ -1,0 +1,69 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.env
+
+# Python & Virtual Environments
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Databases & SQLite
+*.db
+*.sqlite
+*.sqlite3
+
+# Node.js / Vite / Frontend
+node_modules/
+dist/
+build/
+.vite/
+.output/
+.npm
+*.tsbuildinfo
+
+# IDEs & OS Files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Logs & Temporary Files
+*.log
+*.pid
+*.seed
+*.pid.lock
+
+# Data Directory & Runtime Uploads/Logs/Recordings/Snapshots
+data/recordings/*
+data/snapshots/*
+data/uploads/*
+data/logs/*
+!data/recordings/.gitkeep
+!data/snapshots/.gitkeep
+!data/uploads/.gitkeep
+!data/logs/.gitkeep
+!data/*/.gitkeep
+!data/**/.gitkeep
+
+# AI / Machine Learning Model Weights
+models/weights/*.pt
+models/weights/*.onnx
+models/weights/*.bin
+models/weights/*.engine
+models/weights/*.safetensors
+!models/weights/.gitkeep
