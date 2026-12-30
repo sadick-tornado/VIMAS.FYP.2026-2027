@@ -36,9 +36,11 @@ import {
   LoadingIndicator,
   Modal,
   Notice,
-  PageTitle,
+  SecondaryHeader,
   StatusBadge,
+  type SubTab,
 } from '../components/ui';
+import { useUiMode } from '../components/Disclosure';
 
 // --------------------------------------------------
 // Initial model registration payload
@@ -371,6 +373,7 @@ export default function Resources() {
       await api.registerModel(payload);
 
       setModelModalOpen(false);
+      setActiveTab('models');
 
       setNotice(
         'Model validated and registered. Activate it below before monitoring or analysis.'
@@ -505,6 +508,7 @@ export default function Resources() {
         enabled: false,
       });
       setPresetModalOpen(false);
+      setActiveTab('rules');
       setNotice(
         `Created "${preset.name}" preset (disabled by default). Enable it in Monitoring rules after reviewing.`,
       );
@@ -747,23 +751,44 @@ export default function Resources() {
   // Render
   // ------------------------------------------------
 
+  const { advancedMode } = useUiMode();
+
+  type ResourceTab = 'rules' | 'zones' | 'models' | 'overview';
+  const [activeTab, setActiveTab] = useState<ResourceTab>('rules');
+
+  const resourceTabs: SubTab<ResourceTab>[] = [
+    { id: 'rules', label: 'Monitoring Rules', icon: Zap, badge: rules?.length || undefined },
+    { id: 'models', label: 'AI Models', icon: Cpu, badge: models?.length || undefined },
+    ...(advancedMode
+      ? [
+          { id: 'zones' as const, label: 'Legacy Zones', icon: Box, badge: zones?.length || undefined },
+          { id: 'overview' as const, label: 'Resource Metrics', icon: ShieldCheck },
+        ]
+      : []),
+  ];
+
+  const effectiveResourceTab: ResourceTab =
+    !advancedMode && (activeTab === 'zones' || activeTab === 'overview')
+      ? 'rules'
+      : activeTab;
+
   return (
     <div className="view">
 
-      <PageTitle
-        eyebrow="DETECTION CONFIGURATION"
-        title="Rules & zones"
-        subtitle="Configure monitoring rules, spatial zones, and local inference models."
+      <SecondaryHeader<ResourceTab>
+        tabs={resourceTabs}
+        activeTab={effectiveResourceTab}
+        onTabChange={setActiveTab}
         actions={
-          <>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             <button
               type="button"
-              className="button button-secondary"
+              className="button button-secondary button-sm"
               onClick={() => void load()}
               disabled={loading || busy}
             >
               <RefreshCw
-                size={15}
+                size={14}
                 className={loading ? 'spin' : ''}
               />
               Refresh
@@ -771,14 +796,14 @@ export default function Resources() {
 
             <button
               type="button"
-              className="button button-primary"
+              className="button button-primary button-sm"
               onClick={() => setModelModalOpen(true)}
               disabled={busy}
             >
-              <Plus size={15} />
+              <Plus size={14} />
               Register model
             </button>
-          </>
+          </div>
         }
       />
 
@@ -794,11 +819,9 @@ export default function Resources() {
         </Notice>
       )}
 
-      {/* ============================================
-          CONFIGURATION OVERVIEW
-          ============================================ */}
-
-      <section className="metric-grid">
+      {/* TAB 4: RESOURCE METRICS OVERVIEW */}
+      {effectiveResourceTab === 'overview' && (
+        <section className="metric-grid">
 
         <article className="metric-card">
           <div className="metric-label">
@@ -873,17 +896,10 @@ export default function Resources() {
         </article>
 
       </section>
+      )}
 
-      {/* ============================================
-          RULES AND ZONES
-          ============================================ */}
-
-      <div className="resource-grid">
-
-        {/* --------------------------------------
-            RULES
-            -------------------------------------- */}
-
+      {/* TAB 1: MONITORING RULES */}
+      {effectiveResourceTab === 'rules' && (
         <section className="panel resource-panel">
 
           <div className="panel-heading">
@@ -960,11 +976,10 @@ export default function Resources() {
           </p>
 
         </section>
+      )}
 
-        {/* --------------------------------------
-            ZONES
-            -------------------------------------- */}
-
+      {/* TAB 2: SPATIAL ZONES */}
+      {effectiveResourceTab === 'zones' && (
         <section className="panel resource-panel">
 
           <div className="panel-heading">
@@ -1069,11 +1084,10 @@ export default function Resources() {
           </form>
 
         </section>
+      )}
 
-        {/* ======================================
-            MODEL MANAGEMENT
-            ====================================== */}
-
+      {/* TAB 3: INFERENCE MODELS */}
+      {effectiveResourceTab === 'models' && (
         <section className="panel resource-panel models-panel">
 
           <div className="panel-heading">
@@ -1297,8 +1311,7 @@ export default function Resources() {
           </p>
 
         </section>
-
-      </div>
+      )}
 
       {/* ============================================
           FLOATING MODEL REGISTRATION MODAL

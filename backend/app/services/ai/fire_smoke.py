@@ -44,6 +44,7 @@ class FireSmokeDetector(DetectionModel):
         confidence_threshold: float | None = None,
         iou_threshold: float = 0.45,
         image_size: int = 640,
+        expected_sha256: str | None = None,
     ) -> None:
         selected_device = settings.inference_device if device is None else device
         selected_confidence = (
@@ -69,6 +70,7 @@ class FireSmokeDetector(DetectionModel):
             confidence_threshold=selected_confidence,
             iou_threshold=iou_threshold,
             image_size=image_size,
+            expected_sha256=expected_sha256,
         )
         self._canonical_classes: dict[int, str] = {}
         self._lock = threading.RLock()

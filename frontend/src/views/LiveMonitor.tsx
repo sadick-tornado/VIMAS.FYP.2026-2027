@@ -4,7 +4,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 
 import {
   Activity,
@@ -15,9 +17,20 @@ import {
   Clock3,
   Cloud,
   Cpu,
+  Download,
   Eye,
+  FileJson,
+  Film,
   Flame,
   Layers,
+  LayoutGrid,
+  Maximize2,
+  MessageSquareText,
+  Minus,
+  Move,
+  Pause,
+  Play,
+  Plus,
   Radio,
   RefreshCw,
   ShieldCheck,
@@ -25,24 +38,47 @@ import {
   Video,
   Wifi,
   WifiOff,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 
 import {
   api,
   asList,
-  getAccessToken,
   socketUrl,
   type Camera as CameraType,
   type Model,
   type MonitoringStatus,
+  type User,
 } from '../services/api';
 
 import {
   EmptyState,
   Notice,
-  PageTitle,
+  SecondaryHeader,
   StatusBadge,
+  type PageKey,
+  type SubTab,
 } from '../components/ui';
+import { useUiMode } from '../components/Disclosure';
+import { AiProvenanceBanner } from '../components/AiProvenanceBanner';
+import { playAudioCue } from '../services/audioFeedback';
+import { ContextualVideoOverlay } from '../components/ContextualVideoOverlay';
+import {
+  loadContextualOverlayEnabled,
+  persistContextualOverlayEnabled,
+} from '../services/contextualOverlay';
+import {
+  buildLiveSessionExportPayload,
+  createLiveCameraContextState,
+  ingestLiveAlertEvent,
+  ingestLiveDetectionFrame,
+  maskLivePlateForViewer,
+  toLiveContextualFeedResponse,
+  type LiveCameraContextState,
+  type LiveDetectionInput,
+} from '../services/liveContextualFeed';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -54,7 +90,7 @@ type SocketStatus =
   | 'connected'
   | 'error';
 
-interface Detection {
+interface Detection extends LiveDetectionInput {
   class_id?: number;
   class_name?: string;
   confidence?: number;
@@ -66,6 +102,46 @@ interface Detection {
     y2?: number;
   };
   tracking_id?: string | number;
+  plate_text?: string | null;
+  plate_confidence?: number | null;
+  vehicle_color?: string | null;
+  vehicle_type?: string | null;
+}
+
+type LiveViewMode = 'analyzed' | 'original' | 'dual';
+
+function describeLiveAspect(width: number, height: number): string {
+  if (width <= 0 || height <= 0) return 'Detecting…';
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const g = gcd(Math.round(width), Math.round(height));
+  const rw = Math.round(width / g);
+  const rh = Math.round(height / g);
+  const ratioStr = rw <= 32 && rh <= 32 ? `${rw}:${rh}` : (width / height).toFixed(2);
+  const orient = height > width ? 'Portrait' : width > height ? 'Landscape' : 'Square';
+  return `${width}×${height} px (${ratioStr} ${orient})`;
+}
+
+function computeLiveScaledSize(
+  stageW: number,
+  stageH: number,
+  nativeW: number,
+  nativeH: number,
+  mode: 'fit' | 'native',
+  zoomFactor: number,
+): { width: number; height: number; pctOfNative: number } {
+  const ow = nativeW > 0 ? nativeW : 640;
+  const oh = nativeH > 0 ? nativeH : 360;
+  const aw = Math.max(140, stageW - 16);
+  const ah = Math.max(140, stageH - 16);
+  if (mode === 'native') {
+    const w = Math.max(64, Math.round(ow * zoomFactor));
+    const h = Math.max(64, Math.round(oh * zoomFactor));
+    return { width: w, height: h, pctOfNative: Math.round((w / ow) * 100) };
+  }
+  const scale = Math.min(aw / ow, ah / oh);
+  const w = Math.max(64, Math.round(ow * scale * zoomFactor));
+  const h = Math.max(64, Math.round(oh * scale * zoomFactor));
+  return { width: w, height: h, pctOfNative: Math.round((w / ow) * 100) };
 }
 
 interface DetectionFrame {
@@ -228,7 +304,15 @@ function getCameraTone(
 /* Component                                                                  */
 /* -------------------------------------------------------------------------- */
 
-export default function LiveMonitor() {
+export default function LiveMonitor({
+  user,
+  onNavigate,
+}: {
+  user?: User | null;
+  onNavigate?: (page: PageKey) => void;
+}) {
+  const { advancedMode } = useUiMode();
+  const maskPlates = user?.role === 'viewer';
   const [cameras, setCameras] = useState<CameraType[]>([]);
   const [models, setModels] = useState<Model[]>([]);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
@@ -248,6 +332,34 @@ export default function LiveMonitor() {
 
   const [detectionsByCamera, setDetectionsByCamera] =
     useState<Record<string, DetectionFrame>>({});
+  const [liveContextByCamera, setLiveContextByCamera] =
+    useState<Record<string, LiveCameraContextState>>({});
+
+  // Video-Analysis parity features in Live Streaming:
+  // 1) Contextual Video Information Overlay (On/Off toggle persisted in localStorage)
+  const [contextOverlayEnabled, setContextOverlayEnabled] = useState<boolean>(() =>
+    loadContextualOverlayEnabled(typeof window !== 'undefined' ? window.localStorage : null, true),
+  );
+  // 2) View mode: AI Analyzed | Original Raw | Dual Side-by-Side
+  const [viewMode, setViewMode] = useState<LiveViewMode>('analyzed');
+  // 3) Assessed dimensions + Non-Cropping Zoom & Pan (inline & expanded/fullscreen modal)
+  const [intrinsicDims, setIntrinsicDims] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [inlineStageSize, setInlineStageSize] = useState<{ width: number; height: number }>({ width: 640, height: 420 });
+  const [zoomMode, setZoomMode] = useState<'fit' | 'native'>('fit');
+  const [zoomFactor, setZoomFactor] = useState<number>(1.0);
+  const [expandedOpen, setExpandedOpen] = useState<boolean>(false);
+  const [modalStageSize, setModalStageSize] = useState<{ width: number; height: number }>({ width: 1100, height: 680 });
+  const [modalZoomMode, setModalZoomMode] = useState<'fit' | 'native'>('fit');
+  const [modalZoomFactor, setModalZoomFactor] = useState<number>(1.0);
+  // 4) Detection Intelligence panel tabs (Current Frame vs Live Timeline) & class filter
+  const [intelTab, setIntelTab] = useState<'current' | 'timeline'>('current');
+  const [classFilter, setClassFilter] = useState<string>('all');
+  // 5) Live Preview Pause / Resume (freezes current frame cleanly without stopping backend AI monitoring)
+  const [streamPaused, setStreamPaused] = useState<boolean>(false);
+  const [frozenAnalyzedUrl, setFrozenAnalyzedUrl] = useState<string | null>(null);
+  const [frozenRawUrl, setFrozenRawUrl] = useState<string | null>(null);
+  const [pausedElapsedSec, setPausedElapsedSec] = useState<number>(0);
+  const rawImgRef = useRef<HTMLImageElement | null>(null);
 
   const [messages, setMessages] = useState<string[]>([]);
 
@@ -262,6 +374,37 @@ export default function LiveMonitor() {
 
   const socketRef = useRef<WebSocket | null>(null);
   const mountedRef = useRef(true);
+  const lastCriticalAudioAtRef = useRef<number>(0);
+  const inlineViewportRef = useRef<HTMLDivElement | null>(null);
+  const modalViewportRef = useRef<HTMLDivElement | null>(null);
+  const modalOverlayHostRef = useRef<HTMLDivElement | null>(null);
+  const liveImgRef = useRef<HTMLImageElement | null>(null);
+  const panDragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+    target: HTMLDivElement | null;
+  }>({ active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0, target: null });
+
+  const toggleContextOverlay = useCallback(() => {
+    setContextOverlayEnabled((prev) => {
+      const next = !prev;
+      persistContextualOverlayEnabled(typeof window !== 'undefined' ? window.localStorage : null, next);
+      return next;
+    });
+  }, []);
+
+  const toggleLiveTrueFullscreen = useCallback(() => {
+    const host = modalOverlayHostRef.current;
+    if (!host || typeof document === 'undefined') return;
+    if (document.fullscreenElement === host) {
+      void document.exitFullscreen().catch(() => {});
+    } else if (typeof host.requestFullscreen === 'function') {
+      void host.requestFullscreen().catch(() => {});
+    }
+  }, []);
 
   /* ------------------------------------------------------------------------ */
   /* Derived state                                                            */
@@ -324,6 +467,227 @@ export default function LiveMonitor() {
   const latestDetectionTime = currentFrame?.timestamp
     ? formatTime(currentFrame.timestamp)
     : 'Waiting for first detection update';
+
+  const assessedDims = useMemo(() => {
+    if (intrinsicDims.width > 0 && intrinsicDims.height > 0) return intrinsicDims;
+    if (currentFrame?.frame_width && currentFrame?.frame_height) {
+      return { width: currentFrame.frame_width, height: currentFrame.frame_height };
+    }
+    return { width: 640, height: 360 };
+  }, [intrinsicDims, currentFrame]);
+
+  const isPortraitStream = assessedDims.height > assessedDims.width;
+
+  const inlineMediaSize = useMemo(
+    () =>
+      computeLiveScaledSize(
+        viewMode === 'dual' ? Math.max(240, inlineStageSize.width / 2 - 8) : inlineStageSize.width,
+        inlineStageSize.height,
+        assessedDims.width,
+        assessedDims.height,
+        zoomMode,
+        zoomFactor,
+      ),
+    [inlineStageSize, assessedDims, zoomMode, zoomFactor, viewMode],
+  );
+
+  const modalMediaSize = useMemo(
+    () =>
+      computeLiveScaledSize(
+        viewMode === 'dual' ? Math.max(300, modalStageSize.width / 2 - 12) : modalStageSize.width,
+        modalStageSize.height,
+        assessedDims.width,
+        assessedDims.height,
+        modalZoomMode,
+        modalZoomFactor,
+      ),
+    [modalStageSize, assessedDims, modalZoomMode, modalZoomFactor, viewMode],
+  );
+
+  const activeLiveContextState = streamCameraId ? liveContextByCamera[streamCameraId] || null : null;
+  const captureImgFrameUrl = (img: HTMLImageElement | null): string | null => {
+    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      return null;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0);
+      return canvas.toDataURL('image/jpeg', 0.92);
+    } catch {
+      return null;
+    }
+  };
+
+  const toggleLiveStreamPause = useCallback(() => {
+    if (!monitoringRunning || !streamCameraId) return;
+    setStreamPaused((prev) => {
+      if (!prev) {
+        const snapMain = captureImgFrameUrl(liveImgRef.current);
+        const snapRaw = captureImgFrameUrl(rawImgRef.current);
+        setFrozenAnalyzedUrl(snapMain);
+        setFrozenRawUrl(snapRaw);
+        setPausedElapsedSec(activeLiveContextState?.latestElapsedSec ?? 0);
+        return true;
+      }
+      setFrozenAnalyzedUrl(null);
+      setFrozenRawUrl(null);
+      setStreamNonce((v) => v + 1);
+      return false;
+    });
+  }, [monitoringRunning, streamCameraId, activeLiveContextState?.latestElapsedSec]);
+
+  useEffect(() => {
+    setStreamPaused(false);
+    setFrozenAnalyzedUrl(null);
+    setFrozenRawUrl(null);
+  }, [streamCameraId, monitoringRunning]);
+
+  useEffect(() => {
+    if (!monitoringRunning || !streamCameraId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      ) {
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === 'p' || (e.key === ' ' && !(e.target instanceof HTMLButtonElement))) {
+        e.preventDefault();
+        toggleLiveStreamPause();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [monitoringRunning, streamCameraId, toggleLiveStreamPause]);
+
+  const activeLiveContextFeed = useMemo(
+    () =>
+      activeLiveContextState
+        ? toLiveContextualFeedResponse(activeLiveContextState, maskPlates)
+        : null,
+    [activeLiveContextState, maskPlates],
+  );
+
+  const filteredCurrentDetections = useMemo(() => {
+    if (classFilter === 'all') return currentDetections;
+    return currentDetections.filter((d) => {
+      const c = String(d.class_name || '').toLowerCase();
+      if (classFilter === 'vehicles') {
+        return ['car', 'truck', 'bus', 'motorcycle', 'van', 'suv', 'bicycle'].includes(c);
+      }
+      if (classFilter === 'plates') return Boolean(d.plate_text);
+      return c === classFilter;
+    });
+  }, [currentDetections, classFilter]);
+
+  const beginDragPan = (ev: ReactMouseEvent<HTMLDivElement>) => {
+    if (ev.button !== 0) return;
+    const el = ev.currentTarget;
+    if (el.scrollWidth <= el.clientWidth + 2 && el.scrollHeight <= el.clientHeight + 2) return;
+    panDragRef.current = {
+      active: true,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+      target: el,
+    };
+  };
+
+  const moveDragPan = (ev: ReactMouseEvent<HTMLDivElement>) => {
+    const p = panDragRef.current;
+    if (!p.active || !p.target) return;
+    ev.preventDefault();
+    p.target.scrollLeft = p.scrollLeft - (ev.clientX - p.startX);
+    p.target.scrollTop = p.scrollTop - (ev.clientY - p.startY);
+  };
+
+  const endDragPan = () => {
+    panDragRef.current.active = false;
+    panDragRef.current.target = null;
+  };
+
+  // Measure inline live viewport for accurate uncropped Fit & Portrait Side-Rail gutters
+  useEffect(() => {
+    const el = inlineViewportRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const sync = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        setInlineStageSize({ width: r.width, height: r.height });
+      }
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [streamCameraId, viewMode, isPortraitStream]);
+
+  // Measure expanded modal viewport via ResizeObserver
+  useEffect(() => {
+    if (!expandedOpen) return;
+    setModalZoomMode('fit');
+    setModalZoomFactor(1.0);
+    const el = modalViewportRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const sync = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        setModalStageSize({ width: r.width, height: r.height });
+      }
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [expandedOpen, viewMode]);
+
+  // Warm-start Contextual Video Overlay from backend live ring buffer when selecting an active camera
+  useEffect(() => {
+    if (!monitoringRunning || !streamCameraId) return;
+    let cancelled = false;
+    void api
+      .monitoringContext(streamCameraId)
+      .then((res) => {
+        if (cancelled || !Array.isArray(res.frames) || res.frames.length === 0) return;
+        setLiveContextByCamera((prev) => {
+          if (prev[streamCameraId] && prev[streamCameraId].frameCount >= res.frames.length) {
+            return prev;
+          }
+          let state = createLiveCameraContextState(
+            streamCameraId,
+            res.camera_name || streamCamera?.name || `Camera ${streamCameraId}`,
+          );
+          for (const fr of res.frames) {
+            state = ingestLiveDetectionFrame(
+              state,
+              {
+                camera_id: streamCameraId,
+                camera_name: fr.camera_name,
+                detections: (fr.detections || []) as LiveDetectionInput[],
+                frame_width: fr.frame_width,
+                frame_height: fr.frame_height,
+                timestamp: fr.timestamp,
+              },
+              { maskPlates },
+            );
+          }
+          return { ...prev, [streamCameraId]: state };
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [monitoringRunning, streamCameraId, streamCamera?.name, maskPlates]);
 
   /* ------------------------------------------------------------------------ */
   /* Load cameras and monitoring state                                        */
@@ -519,6 +883,33 @@ export default function LiveMonitor() {
 
           const message = payload as SocketMessage;
 
+          if (message.type === 'event' || message.type === 'vehicle.watchlist') {
+            const evCamId = toCameraId(message.camera_id);
+            if (evCamId) {
+              setLiveContextByCamera((prev) => {
+                const base =
+                  prev[evCamId] ??
+                  createLiveCameraContextState(
+                    evCamId,
+                    typeof message.camera_name === 'string' ? message.camera_name : '',
+                  );
+                return {
+                  ...prev,
+                  [evCamId]: ingestLiveAlertEvent(base, {
+                    title: typeof message.title === 'string' ? message.title : undefined,
+                    event_type: typeof message.event_type === 'string' ? message.event_type : undefined,
+                    severity: typeof message.severity === 'string' ? message.severity : undefined,
+                    explanation: typeof message.explanation === 'string' ? message.explanation : undefined,
+                    watchlist_label: typeof message.watchlist_label === 'string' ? message.watchlist_label : undefined,
+                    watchlist_category:
+                      typeof message.watchlist_category === 'string' ? message.watchlist_category : undefined,
+                  }),
+                };
+              });
+            }
+            return;
+          }
+
           if (message.type !== 'detection.update') {
             return;
           }
@@ -569,6 +960,34 @@ export default function LiveMonitor() {
             ...previous,
             [cameraId]: frame,
           }));
+
+          setLiveContextByCamera((previous) => {
+            const base =
+              previous[cameraId] ??
+              createLiveCameraContextState(cameraId, frame.camera_name || `Camera ${cameraId}`);
+            return {
+              ...previous,
+              [cameraId]: ingestLiveDetectionFrame(base, frame, { maskPlates }),
+            };
+          });
+
+          // Play subtle multimodal critical chime (~150 ms attention cue) on fire/smoke detections,
+          // rate-limited to avoid repetitive audio fatigue during continuous frames.
+          const hasFireOrSmoke = detections.some((det) => {
+            const name = (det.class_name || '').toLowerCase();
+            return (
+              det.source_model === 'fire_smoke' ||
+              name === 'fire' ||
+              name === 'smoke'
+            );
+          });
+          if (hasFireOrSmoke) {
+            const nowMs = Date.now();
+            if (nowMs - lastCriticalAudioAtRef.current >= 8000) {
+              lastCriticalAudioAtRef.current = nowMs;
+              playAudioCue('criticalAlert');
+            }
+          }
         };
 
         ws.onerror = () => {
@@ -614,10 +1033,10 @@ export default function LiveMonitor() {
         socketRef.current = null;
       }
     };
-  }, [monitoringRunning]);
+  }, [monitoringRunning, maskPlates]);
 
   /* ------------------------------------------------------------------------ */
-  /* Construct authenticated MJPEG stream URL                                */
+  /* Construct authenticated MJPEG stream URL (HttpOnly session cookie)       */
   /* ------------------------------------------------------------------------ */
 
   const streamUrl = useMemo(() => {
@@ -625,28 +1044,74 @@ export default function LiveMonitor() {
       return '';
     }
 
-    const token = getAccessToken();
-
     const query = new URLSearchParams();
-
-    if (token) {
-      query.set('token', token);
-    }
-
     query.set('v', String(streamNonce));
 
-    const queryString = query.toString();
+    return `/api/monitoring/stream/${encodeURIComponent(streamCameraId)}?${query.toString()}`;
+  }, [streamCameraId, streamNonce]);
 
-    return (
-      `/api/monitoring/stream/${encodeURIComponent(streamCameraId)}` +
-      (queryString ? `?${queryString}` : '')
-    );
+  const rawStreamUrl = useMemo(() => {
+    if (!streamCameraId) return '';
+    const query = new URLSearchParams();
+    query.set('raw', 'true');
+    query.set('v', String(streamNonce));
+    return `/api/monitoring/stream/${encodeURIComponent(streamCameraId)}?${query.toString()}`;
   }, [streamCameraId, streamNonce]);
 
   useEffect(() => {
     setStreamLoaded(false);
     setStreamError('');
+    setIntrinsicDims({ width: 0, height: 0 });
   }, [streamUrl]);
+
+  const handleCaptureLiveSnapshot = () => {
+    const img = liveImgRef.current;
+    if (!img || !img.naturalWidth || !img.naturalHeight) {
+      setNoticeMessage('Wait for a live video frame before capturing a snapshot.');
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0);
+      const url = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      const safeName = (streamCamera?.name || streamCameraId || 'live').replace(/[^a-z0-9_-]+/gi, '_');
+      a.download = `${safeName}_snapshot_${Date.now()}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setNoticeMessage('Saved live frame snapshot (PNG).');
+    } catch {
+      setNoticeMessage('Could not capture snapshot from the live stream.');
+    }
+  };
+
+  const handleExportLiveSessionJson = () => {
+    if (!activeLiveContextState) {
+      setNoticeMessage('No live session telemetry recorded yet.');
+      return;
+    }
+    const activeNames = models
+      .filter((m) => selectedModelIds.includes(String(m.id)))
+      .map((m) => m.name || String(m.id));
+    const payload = buildLiveSessionExportPayload(activeLiveContextState, activeNames);
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = (streamCamera?.name || streamCameraId || 'live').replace(/[^a-z0-9_-]+/gi, '_');
+    a.download = `${safeName}_live_session.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setNoticeMessage('Exported live session contextual JSON.');
+  };
 
   /* ------------------------------------------------------------------------ */
   /* Start monitoring                                                         */
@@ -748,6 +1213,7 @@ export default function LiveMonitor() {
       await refreshStatus();
 
       setDetectionsByCamera({});
+      setLiveContextByCamera({});
       setMessages([]);
       setStreamLoaded(false);
 
@@ -795,41 +1261,86 @@ export default function LiveMonitor() {
     setStreamNonce(value => value + 1);
   };
 
+  type LiveTab = 'wall' | 'feed' | 'pipeline' | 'telemetry';
+  const [activeTab, setActiveTab] = useState<LiveTab>('feed');
+
+  const liveTabs: SubTab<LiveTab>[] = [
+    ...(onNavigate ? [{ id: 'wall' as const, label: 'Multi-Camera Wall', icon: LayoutGrid }] : []),
+    { id: 'feed', label: 'Single-Camera AI', icon: Video },
+    ...(advancedMode
+      ? [
+          { id: 'pipeline' as const, label: 'AI Model Pipeline', icon: Cpu },
+          { id: 'telemetry' as const, label: 'Diagnostics', icon: Signal, badge: activeCameras.length || undefined },
+        ]
+      : []),
+  ];
+
+  const effectiveLiveTab: LiveTab =
+    !advancedMode && (activeTab === 'pipeline' || activeTab === 'telemetry')
+      ? 'feed'
+      : activeTab;
+
   /* ------------------------------------------------------------------------ */
   /* Render                                                                   */
   /* ------------------------------------------------------------------------ */
 
   return (
     <div className="view live-workspace">
-      <PageTitle
-        eyebrow="REAL-TIME MONITORING"
-        title="Live monitor"
-        subtitle="Inspect camera streams and real YOLO detection telemetry from the active monitoring service."
+      <SecondaryHeader<LiveTab>
+        tabs={liveTabs}
+        activeTab={effectiveLiveTab}
+        onTabChange={(next) => {
+          if (next === 'wall' && onNavigate) {
+            onNavigate('wall');
+            return;
+          }
+          setActiveTab(next);
+        }}
         actions={
-          monitoringRunning ? (
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {monitoringRunning ? (
+              <button
+                type="button"
+                className="button button-danger button-sm"
+                onClick={() => void stopMonitoring()}
+                disabled={busy}
+              >
+                <CircleStop size={14} />
+                {busy ? 'Stopping…' : 'Stop monitoring'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="button button-primary button-sm"
+                onClick={() => void startMonitoring()}
+                disabled={
+                  busy ||
+                  loading ||
+                  enabledCameras.length === 0
+                }
+              >
+                <Radio size={14} />
+                {busy ? 'Starting…' : 'Start monitoring'}
+              </button>
+            )}
+
             <button
-              className="button button-danger"
-              onClick={() => void stopMonitoring()}
-              disabled={busy}
+              type="button"
+              className="button button-secondary button-sm"
+              onClick={() => void loadWorkspace()}
+              disabled={loading}
             >
-              <CircleStop size={16} />
-              {busy ? 'Stopping…' : 'Stop monitoring'}
+              <RefreshCw size={14} className={loading ? 'spin' : ''} />
+              Refresh
             </button>
-          ) : (
-            <button
-              className="button button-primary"
-              onClick={() => void startMonitoring()}
-              disabled={
-                busy ||
-                loading ||
-                enabledCameras.length === 0
-              }
-            >
-              <Radio size={16} />
-              {busy ? 'Starting…' : 'Start monitoring'}
-            </button>
-          )
+          </div>
         }
+      />
+
+      <AiProvenanceBanner
+        scope="fire_smoke_and_anpr"
+        provenance={monitoring?.ai_provenance}
+        vehicledinoEnabled={Boolean(monitoring?.ai_provenance?.vehicledino_enabled_by_policy)}
       />
 
       {error && (
@@ -844,100 +1355,98 @@ export default function LiveMonitor() {
         </Notice>
       )}
 
-      {/* -------------------------------------------------------------- */}
-      {/* Monitoring summary                                             */}
-      {/* -------------------------------------------------------------- */}
+      {/* TAB 1: CAMERA STREAM FEED & DETECTIONS */}
+      {effectiveLiveTab === 'feed' && (
+        <>
+          <div className="live-summary-grid">
+            <article className="panel live-summary-card">
+              <div className="live-summary-icon live-icon-purple">
+                <Radio size={18} />
+              </div>
 
-      <div className="live-summary-grid">
-        <article className="panel live-summary-card">
-          <div className="live-summary-icon live-icon-purple">
-            <Radio size={18} />
+              <div>
+                <span>Monitoring service</span>
+                <b>
+                  {monitoringRunning ? 'Running' : 'Stopped'}
+                </b>
+                <small>
+                  {monitoringRunning
+                    ? monitoring.model_ready && monitoring.fire_smoke_model_ready
+                      ? 'Simultaneous General + Fire & Smoke active'
+                      : monitoring.fire_smoke_model_ready
+                        ? 'Fire & Smoke active'
+                        : monitoring.model_ready
+                          ? 'General active · Fire & Smoke inactive'
+                          : 'No model loaded'
+                    : `${selectedModelIds.length} model(s) selected for next start`}
+                </small>
+              </div>
+
+              <span
+                className={`live-summary-indicator ${
+                  monitoringRunning ? 'is-active' : ''
+                }`}
+              />
+            </article>
+
+            <article className="panel live-summary-card">
+              <div className="live-summary-icon live-icon-blue">
+                <Camera size={18} />
+              </div>
+
+              <div>
+                <span>Active cameras</span>
+                <b>{activeCameras.length}</b>
+                <small>
+                  {cameras.length} configured camera
+                  {cameras.length === 1 ? '' : 's'}
+                </small>
+              </div>
+            </article>
+
+            <article className="panel live-summary-card">
+              <div className="live-summary-icon live-icon-green">
+                <Activity size={18} />
+              </div>
+
+              <div>
+                <span>Current detections</span>
+                <b>{detectionCount}</b>
+                <small>
+                  {streamCamera
+                    ? `On ${streamCamera.name || 'selected camera'}`
+                    : 'Select an active camera'}
+                </small>
+              </div>
+            </article>
+
+            <article className="panel live-summary-card">
+              <div className="live-summary-icon live-icon-amber">
+                <Signal size={18} />
+              </div>
+
+              <div>
+                <span>Telemetry connection</span>
+                <b className="live-summary-status">
+                  {socketStatus === 'connected'
+                    ? 'Connected'
+                    : socketStatus === 'connecting'
+                      ? 'Connecting'
+                      : socketStatus === 'error'
+                        ? 'Error'
+                        : 'Offline'}
+                </b>
+                <small>
+                  WebSocket detection updates
+                </small>
+              </div>
+            </article>
           </div>
+        </>
+      )}
 
-          <div>
-            <span>Monitoring service</span>
-            <b>
-              {monitoringRunning ? 'Running' : 'Stopped'}
-            </b>
-            <small>
-              {monitoringRunning
-                ? monitoring.model_ready && monitoring.fire_smoke_model_ready
-                  ? 'Simultaneous General + Fire & Smoke active'
-                  : monitoring.fire_smoke_model_ready
-                    ? 'Fire & Smoke active'
-                    : monitoring.model_ready
-                      ? 'General active · Fire & Smoke inactive'
-                      : 'No model loaded'
-                : `${selectedModelIds.length} model(s) selected for next start`}
-            </small>
-          </div>
-
-          <span
-            className={`live-summary-indicator ${
-              monitoringRunning ? 'is-active' : ''
-            }`}
-          />
-        </article>
-
-        <article className="panel live-summary-card">
-          <div className="live-summary-icon live-icon-blue">
-            <Camera size={18} />
-          </div>
-
-          <div>
-            <span>Active cameras</span>
-            <b>{activeCameras.length}</b>
-            <small>
-              {cameras.length} configured camera
-              {cameras.length === 1 ? '' : 's'}
-            </small>
-          </div>
-        </article>
-
-        <article className="panel live-summary-card">
-          <div className="live-summary-icon live-icon-green">
-            <Activity size={18} />
-          </div>
-
-          <div>
-            <span>Current detections</span>
-            <b>{detectionCount}</b>
-            <small>
-              {streamCamera
-                ? `On ${streamCamera.name || 'selected camera'}`
-                : 'Select an active camera'}
-            </small>
-          </div>
-        </article>
-
-        <article className="panel live-summary-card">
-          <div className="live-summary-icon live-icon-amber">
-            <Signal size={18} />
-          </div>
-
-          <div>
-            <span>Telemetry connection</span>
-            <b className="live-summary-status">
-              {socketStatus === 'connected'
-                ? 'Connected'
-                : socketStatus === 'connecting'
-                  ? 'Connecting'
-                  : socketStatus === 'error'
-                    ? 'Error'
-                    : 'Offline'}
-            </b>
-            <small>
-              WebSocket detection updates
-            </small>
-          </div>
-        </article>
-      </div>
-
-      {/* -------------------------------------------------------------- */}
-      {/* Real-time Multi-Model & Select-All Selector                    */}
-      {/* -------------------------------------------------------------- */}
-
-      {models.length > 0 && (
+      {/* TAB 2: AI MODEL PIPELINE */}
+      {effectiveLiveTab === 'pipeline' && models.length > 0 && (
         <section className="panel va-live-models-panel">
           <div className="va-multimodel-bar">
             <div className="va-multimodel-title">
@@ -1069,487 +1578,1120 @@ export default function LiveMonitor() {
         </section>
       )}
 
-      {/* -------------------------------------------------------------- */}
-      {/* Main stream workspace                                          */}
-      {/* -------------------------------------------------------------- */}
+      {/* TAB 1: CAMERA STREAM FEED & DETECTIONS */}
+      {effectiveLiveTab === 'feed' && (
+        <div className="live-main-grid">
+          <section className="panel live-video-panel">
+            <div className="panel-heading live-video-heading">
+              <div>
+                <h2>Camera preview</h2>
+                <p>
+                  Backend-annotated frames with YOLO bounding boxes.
+                </p>
+              </div>
 
-      <div className="live-main-grid">
-        <section className="panel live-video-panel">
-          <div className="panel-heading live-video-heading">
-            <div>
-              <h2>Camera preview</h2>
-              <p>
-                Backend-annotated frames with YOLO bounding boxes.
-              </p>
+              <div className="live-video-heading-actions">
+                <button
+                  type="button"
+                  className={`button va-btn-xs ${streamPaused ? 'button-primary' : 'button-secondary'}`}
+                  onClick={toggleLiveStreamPause}
+                  disabled={!monitoringRunning || !streamCameraId}
+                  title={
+                    streamPaused
+                      ? 'Resume live camera preview (Shortcut: Space or P)'
+                      : 'Pause / freeze live preview frame for inspection (Shortcut: Space or P)'
+                  }
+                >
+                  {streamPaused ? <Play size={13} /> : <Pause size={13} />}
+                  {streamPaused ? 'Play' : 'Pause'}
+                </button>
+
+                <div className="aw-mode-toggle-group" role="group" aria-label="Live stream view mode">
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${viewMode === 'analyzed' ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => setViewMode('analyzed')}
+                  >
+                    <Layers size={12} /> AI Analyzed
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${viewMode === 'original' ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => setViewMode('original')}
+                  >
+                    <Film size={12} /> Original Raw
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${viewMode === 'dual' ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => setViewMode('dual')}
+                  >
+                    Dual View
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className={`button va-btn-xs ${contextOverlayEnabled ? 'button-primary' : 'button-secondary'}`}
+                  onClick={toggleContextOverlay}
+                  aria-pressed={contextOverlayEnabled}
+                  title="Toggle real-time Contextual Video Information Overlay"
+                >
+                  <MessageSquareText size={13} />
+                  {contextOverlayEnabled ? 'Context: On' : 'Context: Off'}
+                </button>
+
+                <button
+                  type="button"
+                  className="button button-secondary va-btn-xs"
+                  onClick={handleCaptureLiveSnapshot}
+                  disabled={!monitoringRunning || !streamLoaded}
+                  title="Download current live frame as PNG snapshot"
+                >
+                  <Download size={13} /> Snapshot
+                </button>
+
+                <button
+                  type="button"
+                  className="button button-secondary va-btn-xs"
+                  onClick={handleExportLiveSessionJson}
+                  disabled={!activeLiveContextState || activeLiveContextState.frameCount === 0}
+                  title="Export live contextual detections & narration as JSON"
+                >
+                  <FileJson size={13} /> Export JSON
+                </button>
+
+                <button
+                  type="button"
+                  className="button button-secondary va-btn-xs"
+                  onClick={() => setExpandedOpen(true)}
+                  disabled={!monitoringRunning || !streamCameraId}
+                  title="Expand & Fullscreen live viewer with Contextual Overlay"
+                >
+                  <Maximize2 size={13} /> Fullscreen
+                </button>
+
+                <button
+                  className="icon-button"
+                  aria-label="Refresh video stream"
+                  onClick={refreshStream}
+                  disabled={!monitoringRunning || !streamCameraId}
+                >
+                  <RefreshCw size={15} />
+                </button>
+              </div>
             </div>
 
-            <div className="live-video-heading-actions">
-              <StatusBadge
-                tone={
-                  monitoringRunning &&
-                  streamCameraId
-                    ? 'good'
-                    : 'neutral'
-                }
+            {/* Always-Accessible Quick Multi-Model Selector (General + Fire/Smoke) */}
+            {models.length > 0 ? (
+              <div className="live-model-strip">
+                <span className="live-model-strip-label">
+                  <Cpu size={13} /> Active AI Models:
+                </span>
+                <button
+                  type="button"
+                  className={`button va-btn-xs ${allReadySelected ? 'button-primary' : 'button-secondary'}`}
+                  disabled={switchingModels || readyModels.length === 0}
+                  onClick={() => void applyLiveModelSelection(readyModels.map((m) => String(m.id)))}
+                >
+                  <Check size={11} /> All Models ({readyModels.length})
+                </button>
+                {readyModels.some((m) => m.role !== 'fire_smoke') ? (
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${
+                      selectedModelIds.length === 1 &&
+                      models.find((m) => String(m.id) === selectedModelIds[0])?.role !== 'fire_smoke'
+                        ? 'button-primary'
+                        : 'button-secondary'
+                    }`}
+                    disabled={switchingModels}
+                    onClick={() => {
+                      const gen = readyModels.filter((m) => m.role !== 'fire_smoke');
+                      if (gen.length > 0) void applyLiveModelSelection([String(gen[0].id)]);
+                    }}
+                  >
+                    <Layers size={11} /> General Only
+                  </button>
+                ) : null}
+                {readyModels.some((m) => m.role === 'fire_smoke') ? (
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${
+                      selectedModelIds.length === 1 &&
+                      models.find((m) => String(m.id) === selectedModelIds[0])?.role === 'fire_smoke'
+                        ? 'button-primary'
+                        : 'button-secondary'
+                    }`}
+                    disabled={switchingModels}
+                    onClick={() => {
+                      const fs = readyModels.filter((m) => m.role === 'fire_smoke');
+                      if (fs.length > 0) void applyLiveModelSelection([String(fs[0].id)]);
+                    }}
+                  >
+                    <Flame size={11} /> Fire &amp; Smoke Only
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Assessed Native Dimensions & Non-Cropping Zoom/Pan Bar */}
+            {monitoringRunning && streamCameraId ? (
+              <div className="va-zoom-toolbar live-zoom-bar">
+                <div className="va-dims-badge">
+                  <Move size={13} />
+                  <span>
+                    Stream: <b>{describeLiveAspect(assessedDims.width, assessedDims.height)}</b>
+                  </span>
+                  <small>
+                    {inlineMediaSize.width}×{inlineMediaSize.height}px ({inlineMediaSize.pctOfNative}% · 0% cropped)
+                  </small>
+                </div>
+                <div className="va-zoom-controls">
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${zoomMode === 'fit' && Math.abs(zoomFactor - 1) < 0.01 ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => {
+                      setZoomMode('fit');
+                      setZoomFactor(1.0);
+                    }}
+                  >
+                    Fit
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${zoomMode === 'native' && Math.abs(zoomFactor - 1) < 0.01 ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => {
+                      setZoomMode('native');
+                      setZoomFactor(1.0);
+                    }}
+                  >
+                    1:1
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    disabled={zoomFactor <= 0.25}
+                    onClick={() => setZoomFactor((z) => Math.max(0.25, Number((z - 0.25).toFixed(2))))}
+                  >
+                    <ZoomOut size={12} /> <Minus size={10} />
+                  </button>
+                  <input
+                    type="range"
+                    className="va-zoom-slider"
+                    min={0.25}
+                    max={3.0}
+                    step={0.05}
+                    value={zoomFactor}
+                    onChange={(e) => setZoomFactor(Number(e.target.value))}
+                    aria-label="Live stream zoom level"
+                  />
+                  <span className="va-zoom-readout">{Math.round(zoomFactor * 100)}%</span>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    disabled={zoomFactor >= 3.0}
+                    onClick={() => setZoomFactor((z) => Math.min(3.0, Number((z + 0.25).toFixed(2))))}
+                  >
+                    <ZoomIn size={12} /> <Plus size={10} />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="live-camera-toolbar">
+              <label htmlFor="live-camera-select">
+                <Camera size={15} />
+                Camera source
+              </label>
+
+              <select
+                id="live-camera-select"
+                value={selectedCameraId}
+                onChange={event => {
+                  setSelectedCameraId(event.target.value);
+                }}
+                disabled={loading || cameras.length === 0}
               >
-                {monitoringRunning
-                  ? 'Monitoring active'
-                  : 'Not streaming'}
-              </StatusBadge>
+                <option value="">
+                  Select a camera
+                </option>
+
+                {cameras.map(camera => (
+                  <option
+                    key={String(camera.id)}
+                    value={String(camera.id)}
+                    disabled={camera.enabled === false}
+                  >
+                    {camera.name || `Camera ${camera.id}`}
+                    {camera.enabled === false
+                      ? ' · Disabled'
+                      : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {(() => {
+              const vi = (monitoring?.vehicle_intelligence as Record<string, unknown> | undefined) ?? {
+                enabled: true,
+                anpr_enabled: true,
+                ocr_model: 'cct-s-v2-global-model',
+                attributes_enabled: true,
+                make_model_enabled: false,
+              };
+              const updateLiveVi = async (patch: Record<string, unknown>) => {
+                try {
+                  const updated = await api.configureMonitoringVehicleIntelligence(patch);
+                  setMonitoring(updated);
+                } catch (cause) {
+                  setError(cause instanceof Error ? cause.message : 'Could not update live Vehicle Intelligence.');
+                }
+              };
+              return (
+                <div className="vi-inline-config-bar" style={{ marginBottom: '10px' }}>
+                  <div className="vi-inline-config-header">
+                    <strong>Live Vehicle Intelligence &amp; ANPR</strong>
+                    <label className="bulk-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(vi.enabled)}
+                        onChange={(e) => void updateLiveVi({ enabled: e.target.checked })}
+                      />
+                      <span>Enabled on vehicle frames</span>
+                    </label>
+                  </div>
+                  {Boolean(vi.enabled) ? (
+                    <div className="bulk-toggles-row" style={{ marginTop: 0 }}>
+                      <label className="bulk-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(vi.anpr_enabled ?? true)}
+                          onChange={(e) => void updateLiveVi({ anpr_enabled: e.target.checked })}
+                        />
+                        <span>FastALPR OCR</span>
+                      </label>
+                      <label className="bulk-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(vi.attributes_enabled ?? true)}
+                          onChange={(e) => void updateLiveVi({ attributes_enabled: e.target.checked })}
+                        />
+                        <span>Colour &amp; Type</span>
+                      </label>
+                      <label
+                        className="bulk-checkbox"
+                        title={
+                          monitoring?.ai_provenance?.vehicledino_enabled_by_policy
+                            ? 'Experimental VehicleDINO make/model estimation'
+                            : monitoring?.ai_provenance?.vehicledino_disabled_notice ||
+                              'Disabled by Phase 0 AI containment (ENABLE_EXPERIMENTAL_VEHICLEDINO=false)'
+                        }
+                      >
+                        <input
+                          type="checkbox"
+                          checked={
+                            Boolean(monitoring?.ai_provenance?.vehicledino_enabled_by_policy) &&
+                            Boolean(vi.make_model_enabled ?? false)
+                          }
+                          disabled={!monitoring?.ai_provenance?.vehicledino_enabled_by_policy}
+                          onChange={(e) => void updateLiveVi({ make_model_enabled: e.target.checked })}
+                        />
+                        <span>
+                          Make/Model{' '}
+                          {monitoring?.ai_provenance?.vehicledino_enabled_by_policy
+                            ? '(Exp.)'
+                            : '(Disabled — Containment)'}
+                        </span>
+                      </label>
+                      <label className="bulk-checkbox">
+                        <span>OCR:</span>
+                        <select
+                          value={String(vi.ocr_model || 'cct-s-v2-global-model')}
+                          onChange={(e) => void updateLiveVi({ ocr_model: e.target.value })}
+                        >
+                          <option value="cct-s-v2-global-model">cct-s-v2</option>
+                          <option value="cct-xs-v2-global-model">cct-xs-v2</option>
+                        </select>
+                      </label>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })()}
+
+            <div
+              ref={inlineViewportRef}
+              className={`live-video-frame live-stage-viewport ${isPortraitStream ? 'is-portrait-stage' : ''} ${
+                zoomFactor > 1.02 || zoomMode === 'native' ? 'is-pannable' : ''
+              }`}
+              onMouseDown={beginDragPan}
+              onMouseMove={moveDragPan}
+              onMouseUp={endDragPan}
+              onMouseLeave={endDragPan}
+            >
+              {monitoringRunning && streamCameraId ? (
+                <>
+                  {streamPaused ? (
+                    <div className="live-paused-banner" role="status" aria-live="polite">
+                      <Pause size={12} />
+                      <span>PAUSED — Frozen frame</span>
+                      <button
+                        type="button"
+                        className="button button-primary va-btn-xs"
+                        onClick={toggleLiveStreamPause}
+                      >
+                        <Play size={11} /> Resume
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {viewMode === 'dual' ? (
+                    <div className="live-dual-canvas">
+                      <div className="live-dual-pane">
+                        <span className="live-dual-tag">ORIGINAL RAW</span>
+                        <img
+                          ref={rawImgRef}
+                          className="va-sized-media"
+                          style={{
+                            width: `${inlineMediaSize.width}px`,
+                            height: `${inlineMediaSize.height}px`,
+                          }}
+                          src={streamPaused ? (frozenRawUrl || frozenAnalyzedUrl || '') : rawStreamUrl}
+                          alt="Live original raw feed"
+                        />
+                      </div>
+                      <div className="live-dual-pane">
+                        <span className="live-dual-tag is-ai">AI ANALYZED</span>
+                        <img
+                          ref={liveImgRef}
+                          className="va-sized-media"
+                          style={{
+                            width: `${inlineMediaSize.width}px`,
+                            height: `${inlineMediaSize.height}px`,
+                          }}
+                          src={streamPaused ? (frozenAnalyzedUrl || '') : streamUrl}
+                          alt={
+                            streamCamera
+                              ? `Live annotated feed from ${streamCamera.name || 'selected camera'}`
+                              : 'Live annotated camera feed'
+                          }
+                          onLoad={(ev) => {
+                            setStreamLoaded(true);
+                            setStreamError('');
+                            const nw = ev.currentTarget.naturalWidth;
+                            const nh = ev.currentTarget.naturalHeight;
+                            if (nw > 0 && nh > 0) setIntrinsicDims({ width: nw, height: nh });
+                          }}
+                          onError={() => {
+                            if (streamPaused) return;
+                            setStreamLoaded(false);
+                            setStreamError(
+                              'The video stream could not be loaded. Check camera availability, backend streaming and authentication.',
+                            );
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="va-video-scroll-canvas">
+                      <img
+                        ref={liveImgRef}
+                        className={`va-sized-media live-sized-img ${streamLoaded || streamPaused ? 'is-loaded' : ''}`}
+                        style={{
+                          width: `${inlineMediaSize.width}px`,
+                          height: `${inlineMediaSize.height}px`,
+                        }}
+                        src={
+                          streamPaused
+                            ? ((viewMode === 'original' ? frozenRawUrl : frozenAnalyzedUrl) || frozenAnalyzedUrl || frozenRawUrl || '')
+                            : (viewMode === 'original' ? rawStreamUrl : streamUrl)
+                        }
+                        alt={
+                          streamCamera
+                            ? `Live ${viewMode === 'original' ? 'original' : 'annotated'} feed from ${streamCamera.name || 'selected camera'}`
+                            : 'Live camera feed'
+                        }
+                        onLoad={(ev) => {
+                          setStreamLoaded(true);
+                          setStreamError('');
+                          const nw = ev.currentTarget.naturalWidth;
+                          const nh = ev.currentTarget.naturalHeight;
+                          if (nw > 0 && nh > 0) setIntrinsicDims({ width: nw, height: nh });
+                        }}
+                        onError={() => {
+                          if (streamPaused) return;
+                          setStreamLoaded(false);
+                          setStreamError(
+                            'The video stream could not be loaded. Check camera availability, backend streaming and authentication.',
+                          );
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {!streamLoaded && (
+                    <div className="live-video-overlay">
+                      <div className="live-video-overlay-icon">
+                        {streamError ? (
+                          <AlertCircle size={23} />
+                        ) : (
+                          <LoaderCircleIcon />
+                        )}
+                      </div>
+
+                      <b>
+                        {streamError
+                          ? 'Video feed unavailable'
+                          : 'Waiting for camera frames'}
+                      </b>
+
+                      <span>
+                        {streamError ||
+                          'The camera worker must publish a frame before the preview appears.'}
+                      </span>
+
+                      {streamError && (
+                        <button
+                          className="button button-secondary"
+                          onClick={refreshStream}
+                        >
+                          <RefreshCw size={14} />
+                          Retry stream
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Real-Time Contextual Video Information Overlay (Portrait Side Rails & Landscape Glass HUD) */}
+                  <ContextualVideoOverlay
+                    enabled={contextOverlayEnabled}
+                    feed={activeLiveContextFeed}
+                    loading={false}
+                    currentTime={streamPaused ? pausedElapsedSec : (activeLiveContextState?.latestElapsedSec ?? 0)}
+                    videoWidth={viewMode === 'dual' ? inlineMediaSize.width * 2 : assessedDims.width}
+                    videoHeight={viewMode === 'dual' ? inlineMediaSize.height : assessedDims.height}
+                    stageWidth={inlineStageSize.width}
+                    stageHeight={inlineStageSize.height}
+                    renderedVideoWidth={
+                      viewMode === 'dual' ? inlineMediaSize.width * 2 + 12 : inlineMediaSize.width
+                    }
+                    bottomClearancePx={12}
+                    compact={true}
+                  />
+
+                  <div className="live-video-status">
+                    <span className="live-video-status-dot" />
+                    LIVE
+                  </div>
+
+                  {streamCamera && (
+                    <div className="live-video-camera-name">
+                      <Camera size={13} />
+                      {streamCamera.name || `Camera ${streamCamera.id}`}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="live-video-empty">
+                  <div className="live-video-empty-icon">
+                    <Video size={27} />
+                  </div>
+
+                  <h3>
+                    {loading
+                      ? 'Loading cameras'
+                      : cameras.length === 0
+                        ? 'No cameras configured'
+                        : !monitoringRunning
+                          ? 'Monitoring is not active'
+                          : 'No active camera selected'}
+                  </h3>
+
+                  <p>
+                    {loading
+                      ? 'Retrieving camera configuration and monitoring status.'
+                      : cameras.length === 0
+                        ? 'Add and enable a camera in Camera Manager before starting live monitoring.'
+                        : !monitoringRunning
+                          ? 'Choose an enabled camera, then start monitoring to receive an annotated video stream.'
+                          : 'Select an active camera to view its feed.'}
+                  </p>
+
+                  {monitoringRunning &&
+                    activeCameraIds.length === 0 && (
+                      <StatusBadge tone="warn">
+                        No active camera pipeline
+                      </StatusBadge>
+                    )}
+                </div>
+              )}
+            </div>
+
+            <div className="live-video-meta">
+              <div>
+                <span>Selected feed</span>
+                <b>
+                  {streamCamera?.name ||
+                    (streamCameraId
+                      ? `Camera ${streamCameraId}`
+                      : 'No camera')}
+                </b>
+              </div>
+
+              <div>
+                <span>Camera pipeline</span>
+                <StatusBadge
+                  tone={getCameraTone(activeCameraState?.status)}
+                >
+                  {activeCameraState?.status || 'Inactive'}
+                </StatusBadge>
+              </div>
+
+              <div>
+                <span>Last telemetry update</span>
+                <b>{latestDetectionTime}</b>
+              </div>
+            </div>
+
+            {activeCameraState?.last_error && (
+              <div className="live-camera-error">
+                <AlertCircle size={15} />
+                <span>{activeCameraState.last_error}</span>
+              </div>
+            )}
+          </section>
+
+          {/* Detection panel */}
+          <section className="panel live-detection-panel">
+            <div className="panel-heading">
+              <div>
+                <h2>Detection intelligence</h2>
+                <p>
+                  Latest detections received from YOLO inference.
+                </p>
+              </div>
+
+              <div className="live-detection-total">
+                <Eye size={15} />
+                {detectionCount}
+              </div>
+            </div>
+
+            <div className="live-detection-context">
+              <div>
+                <span>Camera</span>
+                <b>
+                  {streamCamera?.name ||
+                    'No camera selected'}
+                </b>
+              </div>
+
+              <div>
+                <span>Frame dimensions</span>
+                <b>
+                  {currentFrame?.frame_width &&
+                  currentFrame?.frame_height
+                    ? `${currentFrame.frame_width} × ${currentFrame.frame_height}`
+                    : 'Not reported'}
+                </b>
+              </div>
+            </div>
+
+            <div className="va-tabs-bar" style={{ marginBottom: '10px' }}>
+              <button
+                type="button"
+                className={`va-tab-btn ${intelTab === 'current' ? 'is-active' : ''}`}
+                onClick={() => setIntelTab('current')}
+              >
+                Current Frame ({filteredCurrentDetections.length})
+              </button>
+              <button
+                type="button"
+                className={`va-tab-btn ${intelTab === 'timeline' ? 'is-active' : ''}`}
+                onClick={() => setIntelTab('timeline')}
+              >
+                Live Timeline ({activeLiveContextState?.items.length ?? 0})
+              </button>
+            </div>
+
+            {intelTab === 'current' ? (
+              <>
+                <div className="aw-class-chips-row" style={{ marginBottom: '10px' }}>
+                  {(['all', 'fire', 'smoke', 'vehicles', 'person', 'plates'] as const).map((cls) => (
+                    <button
+                      key={cls}
+                      type="button"
+                      className={`aw-class-chip ${classFilter === cls ? 'is-active' : ''}`}
+                      onClick={() => setClassFilter(cls)}
+                    >
+                      {cls === 'all' ? 'All' : cls.charAt(0).toUpperCase() + cls.slice(1)}
+                    </button>
+                  ))}
+                </div>
+
+                {filteredCurrentDetections.length > 0 ? (
+                  <div className="live-detection-list">
+                    {filteredCurrentDetections.map((detection, index) => {
+                      const normalizedClass = String(detection.class_name || '').trim().toLowerCase();
+                      const isFireSmoke = detection.source_model === 'fire_smoke';
+                      const isFire = isFireSmoke && normalizedClass === 'fire';
+                      const isSmoke = isFireSmoke && normalizedClass === 'smoke';
+                      const rowToneClass = isFire
+                        ? 'is-hazard-fire'
+                        : isSmoke
+                          ? 'is-hazard-smoke'
+                          : '';
+                      const sourceLabel = isFireSmoke
+                        ? 'Fire & Smoke model'
+                        : detection.source_model === 'general'
+                          ? 'General model'
+                          : detection.source_model || 'General model';
+                      const plateShown = detection.plate_text
+                        ? maskPlates
+                          ? maskLivePlateForViewer(detection.plate_text)
+                          : detection.plate_text
+                        : '';
+
+                      return (
+                        <div
+                          className={`live-detection-row ${rowToneClass}`}
+                          key={`${detection.source_model ?? 'general'}-${detection.tracking_id ?? detection.class_id ?? detection.class_name ?? 'object'}-${index}`}
+                        >
+                          <div className="live-detection-symbol">
+                            {isFire ? (
+                              <Flame size={16} />
+                            ) : isSmoke ? (
+                              <Cloud size={16} />
+                            ) : (
+                              <Eye size={16} />
+                            )}
+                          </div>
+
+                          <div className="live-detection-copy">
+                            <b>
+                              {isFire
+                                ? 'FIRE'
+                                : isSmoke
+                                  ? 'SMOKE'
+                                  : detection.class_name ||
+                                    `Class ${detection.class_id ?? 'unknown'}`}
+                              {plateShown ? ` · ${plateShown}` : ''}
+                            </b>
+
+                            <span>
+                              {sourceLabel}
+                              {detection.vehicle_color ? ` · ${detection.vehicle_color}` : ''}
+                              {detection.tracking_id !== undefined && detection.tracking_id !== null
+                                ? ` · Track ${detection.tracking_id}`
+                                : ''}
+                            </span>
+                          </div>
+
+                          <div className="live-detection-confidence">
+                            <b>{confidenceLabel(detection.confidence)}</b>
+                            <span>Confidence</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <EmptyState
+                    icon={Eye}
+                    title={
+                      monitoringRunning
+                        ? 'Waiting for detections'
+                        : 'No active detections'
+                    }
+                    description={
+                      monitoringRunning
+                        ? 'Detection information will appear when the backend publishes a detection update for this camera.'
+                        : 'Start monitoring to receive actual YOLO detection updates.'
+                    }
+                  />
+                )}
+              </>
+            ) : activeLiveContextState && activeLiveContextState.items.length > 0 ? (
+              <div className="live-timeline-log">
+                {[...activeLiveContextState.items].reverse().slice(0, 40).map((entry) => (
+                  <div key={entry.id} className={`live-timeline-item is-${entry.severity}`}>
+                    <div className="live-timeline-head">
+                      <strong>{entry.headline}</strong>
+                      <span>{entry.meta_label}</span>
+                    </div>
+                    <p>{entry.detail}</p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <EmptyState
+                icon={Clock3}
+                title="No live timeline entries yet"
+                description="Human-readable scene insights, hazards, vehicles, and plates will stream here chronologically as monitoring runs."
+              />
+            )}
+
+            <div className="live-detection-footnote">
+              <ShieldCheck size={14} />
+              <span>
+                Detection labels and confidence scores are
+                received from the backend. No client-side
+                detections are simulated.
+              </span>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 3: PIPELINES & TELEMETRY */}
+      {effectiveLiveTab === 'telemetry' && (
+        <div className="live-secondary-grid">
+          <section className="panel live-camera-list-panel">
+            <div className="panel-heading">
+              <div>
+                <h2>Camera pipelines</h2>
+                <p>
+                  Status reported by the monitoring manager.
+                </p>
+              </div>
 
               <button
+                type="button"
                 className="icon-button"
-                aria-label="Refresh video stream"
-                onClick={refreshStream}
-                disabled={!monitoringRunning || !streamCameraId}
+                aria-label="Refresh monitoring status"
+                onClick={() => {
+                  void refreshStatus().catch(cause => {
+                    setError(
+                      cause instanceof Error
+                        ? cause.message
+                        : 'Could not refresh monitoring status.',
+                    );
+                  });
+                }}
               >
                 <RefreshCw size={15} />
               </button>
             </div>
-          </div>
 
-          <div className="live-camera-toolbar">
-            <label htmlFor="live-camera-select">
-              <Camera size={15} />
-              Camera source
-            </label>
-
-            <select
-              id="live-camera-select"
-              value={selectedCameraId}
-              onChange={event => {
-                setSelectedCameraId(event.target.value);
-              }}
-              disabled={loading || cameras.length === 0}
-            >
-              <option value="">
-                Select a camera
-              </option>
-
-              {cameras.map(camera => (
-                <option
-                  key={String(camera.id)}
-                  value={String(camera.id)}
-                  disabled={camera.enabled === false}
-                >
-                  {camera.name || `Camera ${camera.id}`}
-                  {camera.enabled === false
-                    ? ' · Disabled'
-                    : ''}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="live-video-frame">
-            {monitoringRunning && streamCameraId ? (
-              <>
-                <img
-                  className={`live-video-image ${
-                    streamLoaded ? 'is-loaded' : ''
-                  }`}
-                  src={streamUrl}
-                  alt={
-                    streamCamera
-                      ? `Live annotated feed from ${streamCamera.name || 'selected camera'}`
-                      : 'Live annotated camera feed'
-                  }
-                  onLoad={() => {
-                    setStreamLoaded(true);
-                    setStreamError('');
-                  }}
-                  onError={() => {
-                    setStreamLoaded(false);
-                    setStreamError(
-                      'The video stream could not be loaded. Check camera availability, backend streaming and authentication.',
-                    );
-                  }}
-                />
-
-                {!streamLoaded && (
-                  <div className="live-video-overlay">
-                    <div className="live-video-overlay-icon">
-                      {streamError ? (
-                        <AlertCircle size={23} />
-                      ) : (
-                        <LoaderCircleIcon />
-                      )}
-                    </div>
-
-                    <b>
-                      {streamError
-                        ? 'Video feed unavailable'
-                        : 'Waiting for camera frames'}
-                    </b>
-
-                    <span>
-                      {streamError ||
-                        'The camera worker must publish a frame before the preview appears.'}
+            {activeCameras.length > 0 ? (
+              <div className="live-camera-list">
+                {activeCameras.map(camera => (
+                  <button
+                    type="button"
+                    className={`live-camera-row ${
+                      streamCameraId === camera.id
+                        ? 'selected'
+                        : ''
+                    }`}
+                    key={camera.id}
+                    onClick={() => {
+                      setSelectedCameraId(camera.id);
+                      setActiveTab('feed');
+                    }}
+                  >
+                    <span className="live-camera-row-icon">
+                      <Camera size={16} />
                     </span>
 
-                    {streamError && (
-                      <button
-                        className="button button-secondary"
-                        onClick={refreshStream}
-                      >
-                        <RefreshCw size={14} />
-                        Retry stream
-                      </button>
-                    )}
-                  </div>
-                )}
+                    <span className="live-camera-row-copy">
+                      <b>
+                        {camera.name ||
+                          `Camera ${camera.id}`}
+                      </b>
+                      <small>
+                        {camera.id}
+                      </small>
+                    </span>
 
-                <div className="live-video-status">
-                  <span className="live-video-status-dot" />
-                  LIVE
-                </div>
-
-                {streamCamera && (
-                  <div className="live-video-camera-name">
-                    <Camera size={13} />
-                    {streamCamera.name || `Camera ${streamCamera.id}`}
-                  </div>
-                )}
-              </>
-            ) : (
-              <div className="live-video-empty">
-                <div className="live-video-empty-icon">
-                  <Video size={27} />
-                </div>
-
-                <h3>
-                  {loading
-                    ? 'Loading cameras'
-                    : cameras.length === 0
-                      ? 'No cameras configured'
-                      : !monitoringRunning
-                        ? 'Monitoring is not active'
-                        : 'No active camera selected'}
-                </h3>
-
-                <p>
-                  {loading
-                    ? 'Retrieving camera configuration and monitoring status.'
-                    : cameras.length === 0
-                      ? 'Add and enable a camera in Camera Manager before starting live monitoring.'
-                      : !monitoringRunning
-                        ? 'Choose an enabled camera, then start monitoring to receive an annotated video stream.'
-                        : 'Select an active camera to view its feed.'}
-                </p>
-
-                {monitoringRunning &&
-                  activeCameraIds.length === 0 && (
-                    <StatusBadge tone="warn">
-                      No active camera pipeline
+                    <StatusBadge
+                      tone={getCameraTone(camera.status)}
+                    >
+                      {camera.status || 'Unknown'}
                     </StatusBadge>
-                  )}
+                  </button>
+                ))}
               </div>
+            ) : (
+              <EmptyState
+                icon={Camera}
+                title="No active pipelines"
+                description="The monitoring service has not reported an active camera pipeline."
+              />
             )}
-          </div>
+          </section>
 
-          <div className="live-video-meta">
-            <div>
-              <span>Selected feed</span>
-              <b>
-                {streamCamera?.name ||
-                  (streamCameraId
-                    ? `Camera ${streamCameraId}`
-                    : 'No camera')}
-              </b>
-            </div>
+          <section className="panel live-telemetry-panel">
+            <div className="panel-heading">
+              <div>
+                <h2>Connection telemetry</h2>
+                <p>
+                  WebSocket messages received by this browser.
+                </p>
+              </div>
 
-            <div>
-              <span>Camera pipeline</span>
-              <StatusBadge
-                tone={getCameraTone(activeCameraState?.status)}
-              >
-                {activeCameraState?.status || 'Inactive'}
+              <StatusBadge tone={getSocketTone(socketStatus)}>
+                {socketStatus}
               </StatusBadge>
             </div>
 
-            <div>
-              <span>Last telemetry update</span>
-              <b>{latestDetectionTime}</b>
-            </div>
-          </div>
+            <div className="live-telemetry-state">
+              {socketStatus === 'connected' ? (
+                <Wifi size={17} />
+              ) : (
+                <WifiOff size={17} />
+              )}
 
-          {activeCameraState?.last_error && (
-            <div className="live-camera-error">
-              <AlertCircle size={15} />
-              <span>{activeCameraState.last_error}</span>
-            </div>
-          )}
-        </section>
+              <div>
+                <b>
+                  {socketStatus === 'connected'
+                    ? 'Live telemetry connected'
+                    : socketStatus === 'connecting'
+                      ? 'Connecting to telemetry'
+                      : socketStatus === 'error'
+                        ? 'Telemetry connection error'
+                        : 'Telemetry disconnected'}
+                </b>
 
-        {/* ------------------------------------------------------------ */}
-        {/* Detection panel                                              */}
-        {/* ------------------------------------------------------------ */}
-
-        <section className="panel live-detection-panel">
-          <div className="panel-heading">
-            <div>
-              <h2>Detection intelligence</h2>
-              <p>
-                Latest detections received from YOLO inference.
-              </p>
+                <span>
+                  {messages.length} message
+                  {messages.length === 1 ? '' : 's'} received
+                </span>
+              </div>
             </div>
 
-            <div className="live-detection-total">
-              <Eye size={15} />
-              {detectionCount}
-            </div>
-          </div>
-
-          <div className="live-detection-context">
-            <div>
-              <span>Camera</span>
-              <b>
-                {streamCamera?.name ||
-                  'No camera selected'}
-              </b>
-            </div>
-
-            <div>
-              <span>Frame dimensions</span>
-              <b>
-                {currentFrame?.frame_width &&
-                currentFrame?.frame_height
-                  ? `${currentFrame.frame_width} × ${currentFrame.frame_height}`
-                  : 'Not reported'}
-              </b>
-            </div>
-          </div>
-
-          {currentDetections.length > 0 ? (
-            <div className="live-detection-list">
-              {currentDetections.map(
-                (detection, index) => {
-                  const normalizedClass = String(detection.class_name || '').trim().toLowerCase();
-                  const isFireSmoke = detection.source_model === 'fire_smoke';
-                  const isFire = isFireSmoke && normalizedClass === 'fire';
-                  const isSmoke = isFireSmoke && normalizedClass === 'smoke';
-                  const rowToneClass = isFire
-                    ? 'is-hazard-fire'
-                    : isSmoke
-                      ? 'is-hazard-smoke'
-                      : '';
-                  const sourceLabel = isFireSmoke
-                    ? 'Fire & Smoke model'
-                    : detection.source_model === 'general'
-                      ? 'General model'
-                      : detection.source_model || 'General model';
-
-                  return (
+            {messages.length > 0 ? (
+              <div className="live-message-list">
+                {messages.slice(0, 8).map(
+                  (message, index) => (
                     <div
-                      className={`live-detection-row ${rowToneClass}`}
-                      key={`${detection.source_model ?? 'general'}-${detection.tracking_id ?? detection.class_id ?? detection.class_name ?? 'object'}-${index}`}
+                      className="live-message-row"
+                      key={`${index}-${message.slice(0, 24)}`}
                     >
-                      <div className="live-detection-symbol">
-                        {isFire ? (
-                          <Flame size={16} />
-                        ) : isSmoke ? (
-                          <Cloud size={16} />
-                        ) : (
-                          <Eye size={16} />
-                        )}
-                      </div>
-
-                      <div className="live-detection-copy">
-                        <b>
-                          {isFire
-                            ? 'FIRE'
-                            : isSmoke
-                              ? 'SMOKE'
-                              : detection.class_name ||
-                                `Class ${detection.class_id ?? 'unknown'}`}
-                        </b>
-
-                        <span>
-                          {sourceLabel}
-                          {detection.tracking_id !== undefined
-                            ? ` · Track ${detection.tracking_id}`
-                            : ''}
-                        </span>
-                      </div>
-
-                      <div className="live-detection-confidence">
-                        <b>
-                          {confidenceLabel(
-                            detection.confidence,
-                          )}
-                        </b>
-                        <span>Confidence</span>
-                      </div>
+                      <span className="live-message-dot" />
+                      <code>{message}</code>
                     </div>
-                  );
-                },
-              )}
-            </div>
-          ) : (
-            <EmptyState
-              icon={Eye}
-              title={
-                monitoringRunning
-                  ? 'Waiting for detections'
-                  : 'No active detections'
-              }
-              description={
-                monitoringRunning
-                  ? 'Detection information will appear when the backend publishes a detection update for this camera.'
-                  : 'Start monitoring to receive actual YOLO detection updates.'
-              }
-            />
-          )}
-
-          <div className="live-detection-footnote">
-            <ShieldCheck size={14} />
-            <span>
-              Detection labels and confidence scores are
-              received from the backend. No client-side
-              detections are simulated.
-            </span>
-          </div>
-        </section>
-      </div>
-
-      {/* -------------------------------------------------------------- */}
-      {/* Active camera and telemetry panels                             */}
-      {/* -------------------------------------------------------------- */}
-
-      <div className="live-secondary-grid">
-        <section className="panel live-camera-list-panel">
-          <div className="panel-heading">
-            <div>
-              <h2>Camera pipelines</h2>
-              <p>
-                Status reported by the monitoring manager.
-              </p>
-            </div>
-
-            <button
-              className="icon-button"
-              aria-label="Refresh monitoring status"
-              onClick={() => {
-                void refreshStatus().catch(cause => {
-                  setError(
-                    cause instanceof Error
-                      ? cause.message
-                      : 'Could not refresh monitoring status.',
-                  );
-                });
-              }}
-            >
-              <RefreshCw size={15} />
-            </button>
-          </div>
-
-          {activeCameras.length > 0 ? (
-            <div className="live-camera-list">
-              {activeCameras.map(camera => (
-                <button
-                  type="button"
-                  className={`live-camera-row ${
-                    streamCameraId === camera.id
-                      ? 'selected'
-                      : ''
-                  }`}
-                  key={camera.id}
-                  onClick={() => {
-                    setSelectedCameraId(camera.id);
-                  }}
-                >
-                  <span className="live-camera-row-icon">
-                    <Camera size={16} />
-                  </span>
-
-                  <span className="live-camera-row-copy">
-                    <b>
-                      {camera.name ||
-                        `Camera ${camera.id}`}
-                    </b>
-                    <small>
-                      {camera.id}
-                    </small>
-                  </span>
-
-                  <StatusBadge
-                    tone={getCameraTone(camera.status)}
-                  >
-                    {camera.status || 'Unknown'}
-                  </StatusBadge>
-                </button>
-              ))}
-            </div>
-          ) : (
-            <EmptyState
-              icon={Camera}
-              title="No active pipelines"
-              description="The monitoring service has not reported an active camera pipeline."
-            />
-          )}
-        </section>
-
-        <section className="panel live-telemetry-panel">
-          <div className="panel-heading">
-            <div>
-              <h2>Connection telemetry</h2>
-              <p>
-                WebSocket messages received by this browser.
-              </p>
-            </div>
-
-            <StatusBadge tone={getSocketTone(socketStatus)}>
-              {socketStatus}
-            </StatusBadge>
-          </div>
-
-          <div className="live-telemetry-state">
-            {socketStatus === 'connected' ? (
-              <Wifi size={17} />
+                  ),
+                )}
+              </div>
             ) : (
-              <WifiOff size={17} />
+              <div className="live-telemetry-empty">
+                <Clock3 size={16} />
+                Waiting for backend messages.
+              </div>
             )}
+          </section>
+        </div>
+      )}
 
-            <div>
-              <b>
-                {socketStatus === 'connected'
-                  ? 'Live telemetry connected'
-                  : socketStatus === 'connecting'
-                    ? 'Connecting to telemetry'
-                    : socketStatus === 'error'
-                      ? 'Telemetry connection error'
-                      : 'Telemetry disconnected'}
-              </b>
+      {/* EXPANDED & TRUE FULLSCREEN LIVE VIEWER WITH CONTEXTUAL VIDEO OVERLAY */}
+      {expandedOpen &&
+        monitoringRunning &&
+        streamCameraId &&
+        createPortal(
+          <div
+            className="analysis-modal-backdrop"
+            role="presentation"
+            onClick={() => setExpandedOpen(false)}
+          >
+            <section
+              className="analysis-modal-card analysis-media-modal-card"
+              role="dialog"
+              aria-modal="true"
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div className="analysis-modal-header">
+                <div>
+                  <span>LIVE STREAM · {viewMode.toUpperCase()}</span>
+                  <h3>
+                    {streamCamera?.name || `Camera ${streamCameraId}`} —{' '}
+                    {describeLiveAspect(assessedDims.width, assessedDims.height)}
+                  </h3>
+                </div>
 
-              <span>
-                {messages.length} message
-                {messages.length === 1 ? '' : 's'} received
-              </span>
-            </div>
-          </div>
-
-          {messages.length > 0 ? (
-            <div className="live-message-list">
-              {messages.slice(0, 8).map(
-                (message, index) => (
-                  <div
-                    className="live-message-row"
-                    key={`${index}-${message.slice(0, 24)}`}
+                <div className="va-zoom-controls">
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${streamPaused ? 'button-primary' : 'button-secondary'}`}
+                    onClick={toggleLiveStreamPause}
+                    title={streamPaused ? 'Resume live stream (Space / P)' : 'Pause / freeze frame (Space / P)'}
                   >
-                    <span className="live-message-dot" />
-                    <code>{message}</code>
-                  </div>
-                ),
-              )}
-            </div>
-          ) : (
-            <div className="live-telemetry-empty">
-              <Clock3 size={16} />
-              Waiting for backend messages.
-            </div>
-          )}
-        </section>
-      </div>
+                    {streamPaused ? <Play size={13} /> : <Pause size={13} />}
+                    {streamPaused ? 'Play' : 'Pause'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${viewMode === 'analyzed' ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => setViewMode('analyzed')}
+                  >
+                    AI Analyzed
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${viewMode === 'original' ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => setViewMode('original')}
+                  >
+                    Original Raw
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${viewMode === 'dual' ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => setViewMode('dual')}
+                  >
+                    Dual View
+                  </button>
+
+                  <span className="va-divider-dot">|</span>
+
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${modalZoomMode === 'fit' && Math.abs(modalZoomFactor - 1) < 0.01 ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => {
+                      setModalZoomMode('fit');
+                      setModalZoomFactor(1.0);
+                    }}
+                  >
+                    Fit
+                  </button>
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${modalZoomMode === 'native' && Math.abs(modalZoomFactor - 1) < 0.01 ? 'button-primary' : 'button-secondary'}`}
+                    onClick={() => {
+                      setModalZoomMode('native');
+                      setModalZoomFactor(1.0);
+                    }}
+                  >
+                    1:1
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    disabled={modalZoomFactor <= 0.25}
+                    onClick={() => setModalZoomFactor((z) => Math.max(0.25, Number((z - 0.25).toFixed(2))))}
+                  >
+                    <ZoomOut size={13} />
+                  </button>
+                  <input
+                    type="range"
+                    className="va-zoom-slider"
+                    min={0.25}
+                    max={3.0}
+                    step={0.05}
+                    value={modalZoomFactor}
+                    onChange={(e) => setModalZoomFactor(Number(e.target.value))}
+                    aria-label="Expanded live stream zoom"
+                  />
+                  <span className="va-zoom-readout">{Math.round(modalZoomFactor * 100)}%</span>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    disabled={modalZoomFactor >= 3.0}
+                    onClick={() => setModalZoomFactor((z) => Math.min(3.0, Number((z + 0.25).toFixed(2))))}
+                  >
+                    <ZoomIn size={13} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`button va-btn-xs ${contextOverlayEnabled ? 'button-primary' : 'button-secondary'}`}
+                    onClick={toggleContextOverlay}
+                    aria-pressed={contextOverlayEnabled}
+                  >
+                    <MessageSquareText size={13} />
+                    {contextOverlayEnabled ? 'Context: On' : 'Context: Off'}
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    onClick={toggleLiveTrueFullscreen}
+                    title="Open true OS fullscreen while keeping the Contextual Video Overlay active"
+                  >
+                    <Maximize2 size={13} /> Fullscreen
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    onClick={() => setExpandedOpen(false)}
+                    aria-label="Close expanded live viewer"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+
+              <div ref={modalOverlayHostRef} className="va-stage-overlay-host">
+                <div
+                  ref={modalViewportRef}
+                  className="analysis-media-modal-stage va-modal-scroll-stage"
+                  onMouseDown={beginDragPan}
+                  onMouseMove={moveDragPan}
+                  onMouseUp={endDragPan}
+                  onMouseLeave={endDragPan}
+                >
+                  {streamPaused ? (
+                    <div className="live-paused-banner" role="status" aria-live="polite">
+                      <Pause size={12} />
+                      <span>PAUSED — Frozen frame</span>
+                      <button
+                        type="button"
+                        className="button button-primary va-btn-xs"
+                        onClick={toggleLiveStreamPause}
+                      >
+                        <Play size={11} /> Resume
+                      </button>
+                    </div>
+                  ) : null}
+                  {viewMode === 'dual' ? (
+                    <div className="va-modal-dual-canvas">
+                      <img
+                        src={streamPaused ? (frozenRawUrl || frozenAnalyzedUrl || '') : rawStreamUrl}
+                        alt="Expanded live original feed"
+                        style={{ width: `${modalMediaSize.width}px`, height: `${modalMediaSize.height}px` }}
+                        className="va-sized-media"
+                      />
+                      <img
+                        src={streamPaused ? (frozenAnalyzedUrl || '') : streamUrl}
+                        alt="Expanded live AI analyzed feed"
+                        style={{ width: `${modalMediaSize.width}px`, height: `${modalMediaSize.height}px` }}
+                        className="va-sized-media"
+                      />
+                    </div>
+                  ) : (
+                    <div className="va-video-scroll-canvas">
+                      <img
+                        src={
+                          streamPaused
+                            ? ((viewMode === 'original' ? frozenRawUrl : frozenAnalyzedUrl) || frozenAnalyzedUrl || frozenRawUrl || '')
+                            : (viewMode === 'original' ? rawStreamUrl : streamUrl)
+                        }
+                        alt="Expanded live camera stream"
+                        style={{ width: `${modalMediaSize.width}px`, height: `${modalMediaSize.height}px` }}
+                        className="va-sized-media"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <ContextualVideoOverlay
+                  enabled={contextOverlayEnabled}
+                  feed={activeLiveContextFeed}
+                  loading={false}
+                  currentTime={streamPaused ? pausedElapsedSec : (activeLiveContextState?.latestElapsedSec ?? 0)}
+                  videoWidth={viewMode === 'dual' ? modalMediaSize.width * 2 : assessedDims.width}
+                  videoHeight={viewMode === 'dual' ? modalMediaSize.height : assessedDims.height}
+                  stageWidth={modalStageSize.width}
+                  stageHeight={modalStageSize.height}
+                  renderedVideoWidth={
+                    viewMode === 'dual' ? modalMediaSize.width * 2 + 12 : modalMediaSize.width
+                  }
+                  bottomClearancePx={22}
+                  compact={false}
+                />
+              </div>
+            </section>
+          </div>,
+          document.body,
+        )}
 
       <div className="live-footer-note">
         <ShieldCheck size={14} />

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import threading
 from typing import Any, TypeAlias
 
+from app.services.connectivity.security import redact_secrets
+
 
 Frame: TypeAlias = Any
 CameraAddress: TypeAlias = int | str
@@ -76,7 +78,10 @@ class CameraSource(ABC):
             height, width = _frame_dimensions(frame)
             return CameraConnectionResult(True, "Camera source opened and returned a frame", width, height)
         except Exception as exc:
-            return CameraConnectionResult(False, f"Camera connection check failed: {exc}")
+            return CameraConnectionResult(
+                False,
+                f"Camera connection check failed: {redact_secrets(str(exc))}",
+            )
         finally:
             if not was_open:
                 try:
@@ -156,7 +161,9 @@ class OpenCVCameraSource(CameraSource):
                 raise
             except Exception as exc:
                 self._capture = None
-                raise CameraError(f"Failed to open camera source {self.address!r}: {exc}") from exc
+                safe_addr = redact_secrets(str(self.address))
+                safe_err = redact_secrets(str(exc))
+                raise CameraError(f"Failed to open camera source {safe_addr!r}: {safe_err}") from exc
 
     def read(self) -> tuple[bool, Frame | None]:
         """Read one frame from an open source; failed reads never fabricate data."""
@@ -201,7 +208,8 @@ class OpenCVCameraSource(CameraSource):
     def __enter__(self) -> "OpenCVCameraSource":
         """Open this source as a context manager or raise on failure."""
         if not self.open():
-            raise CameraError(f"Could not open camera source {self.address!r}")
+            safe_addr = redact_secrets(str(self.address))
+            raise CameraError(f"Could not open camera source {safe_addr!r}")
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:

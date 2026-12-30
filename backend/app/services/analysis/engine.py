@@ -33,8 +33,10 @@ try:
 except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
+from app.core.config import settings
 from app.services.ai.base import ModelLoadError
 from app.services.ai.onnx_runtime import ONNXDetectionSession
+from app.services.ai.guard import guard_model_file
 from app.services.ai.yolo import YOLODetectionModel
 from app.services.analysis.media import (
     MediaToolUnavailable,
@@ -48,6 +50,8 @@ from app.services.analysis.video_tracker import (
     MultiObjectVideoTracker,
     interpolate_visual_tracks,
 )
+from app.services.vehicles.consensus import TrackVehicleConsensusAccumulator
+from app.services.vehicles.pipeline import enrich_frame_vehicles
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +100,7 @@ class EngineRunRequest:
     on_frame_preview: Callable[[np.ndarray], None] | None = None
     on_progress: Callable[[dict[str, Any]], None] | None = None
     model_specs: list[EngineModelSpec] | None = None
+    vehicle_intelligence_config: dict[str, Any] | None = None
 
 
 class CachedModelSessionManager:
@@ -171,6 +176,7 @@ class CachedModelSessionManager:
                         logger.exception("Error evicting cached %s session", old_fmt)
 
                 if fmt == "onnx":
+                    guard_model_file(weights, spec.model_sha256)  # SEC-005 pinned digest before ONNX Runtime opens it
                     sess = ONNXDetectionSession(
                         weights,
                         role=spec.model_role,
@@ -178,6 +184,7 @@ class CachedModelSessionManager:
                         iou_threshold=spec.iou,
                         intra_op_threads=spec.intra_op_threads,
                         inter_op_threads=spec.inter_op_threads,
+                        expected_sha256=spec.model_sha256,
                     )
                     sess.load(weights)
                     self._sessions[session_key] = (fmt, sess)
@@ -188,6 +195,7 @@ class CachedModelSessionManager:
                         confidence_threshold=spec.confidence,
                         iou_threshold=spec.iou,
                         image_size=spec.image_size,
+                        expected_sha256=spec.model_sha256,
                     )
                     yolo.load(str(weights), device=spec.device or "cpu")
                     self._sessions[session_key] = (fmt, yolo)
@@ -252,14 +260,9 @@ class CachedModelSessionManager:
 
 
 def _color_for_class(class_name: str, model_role: str) -> tuple[int, int, int]:
-    lowered = class_name.strip().lower()
-    if lowered == "fire":
-        return COLOR_FIRE_BGR
-    if lowered == "smoke":
-        return COLOR_SMOKE_BGR
-    if model_role == "fire_smoke":
-        return COLOR_FIRE_BGR
-    return COLOR_GENERAL_BGR
+    from app.services.ai.overlay import resolve_detection_style
+
+    return resolve_detection_style(class_name, model_role).accent_bgr
 
 
 def _format_pts_clock(seconds: float) -> str:
@@ -278,114 +281,61 @@ def render_annotated_frame(
     model_role: str,
     sampling_fps: float | None,
 ) -> np.ndarray:
-    """Draw tracked bounding boxes (both on inferenced frames and smooth inter-sample tracked frames)."""
-    canvas = frame_bgr.copy()
-    height, width = canvas.shape[:2]
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    min_dim = min(width, height)
-    scale = max(0.42, min(0.72, min_dim / 720.0))
-    thickness = 2 if min_dim >= 400 else 1
+    """Draw professional VIMAS tactical boxes and dark-glass telemetry HUD."""
+    from collections import Counter
+    from app.services.ai.overlay import (
+        COLOR_FIRE_BGR,
+        COLOR_SMOKE_BGR,
+        draw_frame_telemetry_hud,
+        draw_professional_detections,
+        resolve_detection_style,
+    )
 
+    counts: Counter[str] = Counter()
+    class_colors: dict[str, tuple[int, int, int]] = {}
     for det in detections:
         cname = str(det.get("class_name") or "object")
-        conf = float(det.get("confidence") or 0.0)
-        tid = det.get("tracking_id")
-        color = _color_for_class(cname, str(det.get("source_model") or model_role))
-        px = det.get("bbox_xyxy")
-        if isinstance(px, (list, tuple)) and len(px) == 4:
-            x1, y1, x2, y2 = (int(round(float(v))) for v in px)
-        else:
-            box = det.get("bbox") or {}
-            bx1 = float(box.get("x1", 0.0))
-            by1 = float(box.get("y1", 0.0))
-            bx2 = float(box.get("x2", 0.0))
-            by2 = float(box.get("y2", 0.0))
-            if max(bx1, by1, bx2, by2) <= 1.01:
-                x1, y1, x2, y2 = int(bx1 * width), int(by1 * height), int(bx2 * width), int(by2 * height)
-            else:
-                x1, y1, x2, y2 = int(bx1), int(by1), int(bx2), int(by2)
+        role = str(det.get("source_model") or model_role)
+        style = resolve_detection_style(cname, role)
+        key = style.display_label.upper()
+        counts[key] += 1
+        class_colors.setdefault(key, style.accent_bgr)
 
-        x1 = max(0, min(width - 2, x1))
-        y1 = max(0, min(height - 2, y1))
-        x2 = max(x1 + 2, min(width - 1, x2))
-        y2 = max(y1 + 2, min(height - 1, y2))
-
-        box_thick = 3 if min_dim >= 540 else 2
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, box_thick)
-
-        # Corner accents for high-visibility tracking clarity
-        corner_len = max(8, min(20, min(x2 - x1, y2 - y1) // 5))
-        cv2.line(canvas, (x1, y1), (x1 + corner_len, y1), (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.line(canvas, (x1, y1), (x1, y1 + corner_len), (255, 255, 255), 1, cv2.LINE_AA)
-
-        id_prefix = f"#{tid} " if tid else ""
-        label = f"{id_prefix}{cname.upper()} {conf:.2f}"
-        (tw, th), baseline = cv2.getTextSize(label, font, scale, thickness)
-        pill_h = th + baseline + 8
-        pill_top = y1 - pill_h if y1 >= pill_h + 4 else min(height - pill_h - 1, y1 + 2)
-        pill_top = max(0, pill_top)
-        pill_bot = min(height - 1, pill_top + pill_h)
-        pill_right = min(width - 1, x1 + tw + 12)
-        cv2.rectangle(canvas, (x1, pill_top), (pill_right, pill_bot), color, -1)
-        cv2.putText(
-            canvas,
-            label,
-            (x1 + 6, pill_bot - baseline - 4),
-            font,
-            scale,
-            (255, 255, 255),
-            thickness,
-            cv2.LINE_AA,
-        )
-
-    # Top-left truthful sampling & tracking status HUD badge
-    hud_scale = max(0.36, min(0.54, width / 1150.0))
-    pts_label = f"PTS {_format_pts_clock(timestamp_seconds)} | F#{frame_index:04d}"
-    classes_hit = sorted({str(d.get("class_name", "")).upper() for d in detections}) if detections else []
-
+    classes_hit = set(counts.keys())
     if was_inferenced:
-        if detections:
-            status_tag = f"INFERENCED ({len(detections)}: {'/'.join(classes_hit[:3])})"
-            badge_color = (
-                COLOR_FIRE_BGR
-                if "FIRE" in classes_hit
-                else (COLOR_SMOKE_BGR if "SMOKE" in classes_hit else COLOR_INFERENCED_TAG)
-            )
-        else:
-            status_tag = "INFERENCED (0 DET)"
-            badge_color = COLOR_INFERENCED_TAG
+        status_tag = "INFERENCED" if detections else "INFERENCED (0)"
+        badge_color = (
+            COLOR_FIRE_BGR
+            if "FIRE" in classes_hit
+            else (COLOR_SMOKE_BGR if "SMOKE" in classes_hit else COLOR_INFERENCED_TAG)
+        )
     else:
         rate_str = f"{sampling_fps:g} FPS" if sampling_fps and sampling_fps > 0 else "SAMPLED"
-        if detections:
-            status_tag = f"TRACKED ({len(detections)}: {'/'.join(classes_hit[:3])} @ {rate_str})"
-            badge_color = (
-                COLOR_FIRE_BGR
-                if "FIRE" in classes_hit
-                else (COLOR_SMOKE_BGR if "SMOKE" in classes_hit else COLOR_TRACKED_TAG)
-            )
-        else:
-            status_tag = f"PASS-THROUGH (0 DET @ {rate_str})"
-            badge_color = COLOR_UNSAMPLED_TAG
+        status_tag = f"TRACKED @ {rate_str}" if detections else f"PASS-THROUGH @ {rate_str}"
+        badge_color = (
+            COLOR_FIRE_BGR
+            if "FIRE" in classes_hit
+            else (COLOR_SMOKE_BGR if "SMOKE" in classes_hit else COLOR_TRACKED_TAG)
+        )
 
-    full_hud = f"{pts_label}  [{status_tag}]"
-    (hw, hh), hbase = cv2.getTextSize(full_hud, font, hud_scale, 1)
-    pad = 6
-    box_w = min(width - 8, hw + pad * 2 + 8)
-    box_h = hh + hbase + pad * 2
+    ordered_counts = sorted(
+        ((k, v, class_colors[k]) for k, v in counts.items()),
+        key=lambda item: (0 if item[0] == "FIRE" else 1 if item[0] == "SMOKE" else 2, -item[1], item[0]),
+    )
 
-    overlay = canvas.copy()
-    cv2.rectangle(overlay, (6, 6), (6 + box_w, 6 + box_h), COLOR_HUD_BG, -1)
-    cv2.addWeighted(overlay, 0.76, canvas, 0.24, 0, canvas)
-    cv2.rectangle(canvas, (6, 6), (10, 6 + box_h), badge_color, -1)
-    cv2.putText(
+    # Reserve top-left HUD height so floating detection pills never overlap the HUD bar
+    canvas = draw_professional_detections(
+        frame_bgr,
+        detections,
+        default_model_role=model_role,
+        top_safe_y=44,
+    )
+    draw_frame_telemetry_hud(
         canvas,
-        full_hud,
-        (15, 6 + box_h - hbase - pad + 1),
-        font,
-        hud_scale,
-        (240, 244, 248) if (was_inferenced or detections) else (188, 196, 208),
-        1,
-        cv2.LINE_AA,
+        primary_text=f"PTS {_format_pts_clock(timestamp_seconds)} | F#{frame_index:04d}",
+        status_text=status_tag,
+        accent_bgr=badge_color,
+        class_counts=ordered_counts,
     )
     return canvas
 
@@ -481,6 +431,10 @@ class VideoAnalysisEngine:
 
         # Rolling 1-sample-interval buffer of intermediate unsampled frames: (frame_idx, pts_s, bgr_frame)
         pending_unsampled: list[tuple[int, float, np.ndarray]] = []
+        vehicle_acc = TrackVehicleConsensusAccumulator()
+        vi_cfg = dict(req.vehicle_intelligence_config or {})
+        vi_vehicles_processed = 0
+        vi_plates_read = 0
         prev_sample_ts: float | None = None
         prev_visual_tracks: list[dict[str, Any]] = []
 
@@ -585,6 +539,33 @@ class VideoAnalysisEngine:
                         frame_width=width,
                         frame_height=height,
                     )
+
+                    # F11: Run Vehicle Intelligence & ANPR on every sampled frame with detected vehicles
+                    if vi_cfg.get("enabled"):
+                        vi_stats = enrich_frame_vehicles(
+                            frame,
+                            tracked_detections,
+                            accumulator=vehicle_acc,
+                            frame_index=frame_index,
+                            frame_pts_seconds=round(ts_seconds, 4),
+                            observed_at=datetime.now(timezone.utc),
+                            config=vi_cfg,
+                        )
+                        vi_vehicles_processed += int(vi_stats.get("vehicles_processed", 0))
+                        vi_plates_read += int(vi_stats.get("plates_read", 0))
+                        # Mirror live consensus plate/attributes onto visual_tracks for crisp video overlay
+                        for vt in visual_tracks:
+                            vt_tid = str(vt.get("track_id") or vt.get("tracking_id") or "")
+                            if vt_tid:
+                                pv = vehicle_acc.preview_track(vt_tid)
+                                if pv:
+                                    for fk in ("plate_text", "plate_confidence", "vehicle_color", "vehicle_type", "vehicle_make", "vehicle_model"):
+                                        if pv.get(fk) is not None:
+                                            vt[fk] = pv[fk]
+                            for td in tracked_detections:
+                                if vt_tid and str(td.get("track_id") or td.get("tracking_id") or "") == vt_tid and td.get("plate_bbox"):
+                                    vt["plate_bbox"] = td["plate_bbox"]
+                                    break
 
                     # Flush buffered unsampled frames between prev_sample and this sample with smooth interpolation
                     _flush_pending_unsampled(ts_seconds, visual_tracks)
@@ -756,6 +737,8 @@ class VideoAnalysisEngine:
             native_fps=native_fps,
         )
 
+        vehicle_consensus = vehicle_acc.finalize_all() if vi_cfg.get("enabled") else []
+
         detection_summary = {
             "total_source_frames": frame_index,
             "analyzed_frames_count": analyzed_count,
@@ -775,6 +758,10 @@ class VideoAnalysisEngine:
             "combined_events_count": len(proposed_events["combined_events"]),
             "general_events_count": len(proposed_events["general_events"]),
             "uncertain_intervals_count": len(proposed_events["uncertain_intervals"]),
+            "vehicle_intelligence_enabled": bool(vi_cfg.get("enabled")),
+            "vehicle_tracks_recognized": len(vehicle_consensus),
+            "vehicle_frames_evaluated": vi_vehicles_processed,
+            "vehicle_plates_read": vi_plates_read,
         }
 
         mean_inf_ms = (
@@ -799,12 +786,30 @@ class VideoAnalysisEngine:
             "output_video_error": output_video_error,
         }
 
+        def _to_safe_relative_ref(raw_path: Path) -> str:
+            """Return managed storage-relative POSIX key or basename — never leak host paths (SEC-016)."""
+            try:
+                storage_root = settings.storage_dir.expanduser().resolve()
+                resolved = raw_path.expanduser().resolve()
+                if resolved != storage_root and storage_root in resolved.parents:
+                    return resolved.relative_to(storage_root).as_posix()
+            except Exception:
+                pass
+            return raw_path.name
+
+        def _sanitize_model_spec_dict(spec_obj: ModelSpec) -> dict[str, Any]:
+            d = asdict(spec_obj)
+            raw_wp = d.pop("weights_path", None)
+            if raw_wp:
+                d["weights_filename"] = Path(str(raw_wp)).name
+            return d
+
         req.results_json_path.parent.mkdir(parents=True, exist_ok=True)
         artifact_payload = {
             "job_id": req.job_id,
             "source_filename": req.source_filename,
-            "original_video_path": str(orig_path),
-            "effective_processing_path": str(proc_path),
+            "original_video_key": _to_safe_relative_ref(orig_path),
+            "effective_processing_key": _to_safe_relative_ref(proc_path),
             "video_metadata": {
                 **probe,
                 "effective_duration_seconds": effective_duration_s,
@@ -814,13 +819,13 @@ class VideoAnalysisEngine:
                 "name": " + ".join(s.model_name for s in active_specs),
                 "role": overlay_role,
                 "format": "+".join(dict.fromkeys(s.model_format for s in active_specs)),
-                "weights_path": req.model_spec.weights_path,
+                "weights_filename": Path(req.model_spec.weights_path).name,
                 "sha256": req.model_spec.model_sha256,
                 "confidence": req.model_spec.confidence,
                 "iou": req.model_spec.iou,
                 "image_size": req.model_spec.image_size,
                 "device": req.model_spec.device,
-                "selected_models": [asdict(s) for s in active_specs],
+                "selected_models": [_sanitize_model_spec_dict(s) for s in active_specs],
             },
             "sampling": {
                 "sampling_fps": None if is_full_fps else float(sampling_fps),  # type: ignore[arg-type]
@@ -857,4 +862,5 @@ class VideoAnalysisEngine:
             "detection_summary": detection_summary,
             "proposed_events": proposed_events,
             "runtime_stats": runtime_stats,
+            "vehicle_sightings_consensus": vehicle_consensus,
         }

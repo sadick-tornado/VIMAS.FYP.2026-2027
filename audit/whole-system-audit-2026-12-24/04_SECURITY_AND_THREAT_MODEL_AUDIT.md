@@ -1,0 +1,86 @@
+# VIMAS Security & Threat Model Audit
+
+> **Scope Note:** This is a defensive security audit of VIMAS source code, configuration, dependencies, and controlled local runtime state. No destructive tests, live exploits, brute-force attacks, or third-party probes were executed. No real secrets or credentials are reproduced. No remediation instructions are included.
+
+---
+
+## 1. Security Asset Inventory
+
+| Asset ID | Sensitive Asset | Storage / Transit Locations | Confidentiality / Integrity / Availability Criticality |
+|---|---|---|---|
+| **AST-01** | User Accounts & Credentials | `users` (`email`, `password_hash`, `role`, `is_active`), `localStorage['vimas_access_token']`, `?token=` URLs | High / Critical / High |
+| **AST-02** | Signing & Vault Master Secrets | `.env` (`APP_SECRET`, `DEVICE_CREDENTIAL_KEY`, `POSTGRES_PASSWORD`, `DATABASE_URL`) | Critical / Critical / Critical |
+| **AST-03** | Camera & NVR Device Credentials | `device_credentials` (AES-256-GCM), legacy `cameras.password_encrypted` (Fernet), `ffmpeg`/`ffprobe` argv, `cameras.last_error` | Critical / High / High |
+| **AST-04** | Live & Recorded Surveillance Video & Evidence | `data/uploads/`, `data/snapshots/`, `data/recordings/`, `data/analysis/thumbnails/`, `evidence_assets`, `events`, `detections`, `object_tracks` | High / Critical / High |
+| **AST-05** | Vehicle Sightings, Plate Numbers & Crop Imagery | `vehicle_sightings`, `plate_watchlist_entries`, `data/evidence/vehicles/` (230 JPEGs), `/api/ws`, MJPEG overlays | High (Personal Data) / High / Medium |
+| **AST-06** | Investigation Cases, Notes & Audit Logs | `incident_cases`, `case_activities`, `review_records`, `audit_logs`, `system_logs` | High / Critical / High |
+| **AST-07** | AI Model Weights & Host Execution Environment | `models/weights/*.pt`, `*.onnx`, `vehicle_intelligence/`, 4 Python venvs, Vite/Node server, PostgreSQL host | Medium / Critical (RCE) / Critical |
+
+---
+
+## 2. Threat Actors & Privilege Levels
+
+| Actor | Capabilities / Entry Points | Relevant Observed Exposures |
+|---|---|---|
+| **TA-1: Unauthenticated LAN / Network Attacker** | Reaches exposed Vite dev server (`0.0.0.0:5173`), exposed FastAPI API, or fresh deployment before admin signup | Vite `6.4.5` RCE (`SEC-007`), Starlette `1.10.0` multipart DoS (`SEC-008`), first-user auto-admin hijack & brute force (`SEC-009`), committed `.env.example` secret token forgery (`SEC-006`), unauthenticated `/docs`/`/openapi.json` (`SEC-015`) |
+| **TA-2: Authenticated `viewer` (Lowest-Privilege User)** | Valid login with empty `PERMISSIONS` set (`permissions.py:48`) | 4 bypasses of license-plate masking (`PRV-001`), cross-user private event/evidence/review/export read (`SEC-002`, `SEC-003`), internal case notes & staff roster exposure (`PRV-006`), host/path/settings/camera URI reconnaissance (`SEC-012`), audit-log flooding & subprocess DoS (`PRV-005`, `PRF-005`), O(N²·M²) proximity DoS (`FNC-010`) |
+| **TA-3: Authenticated `operator` (Malicious or Compromised Insider)** | Broad global permissions (`sites.manage`, `cameras.manage`, `analysis.manage`, `events.update`, `cases.manage`, `vehicles.*`) | Arbitrary managed-storage file read (`SEC-001`), cross-user private event/job tampering (`SEC-002`), SSRF/DNS-rebinding/loopback/local-file access (`SEC-004`), global analysis queue pause (`PRF-004`), cross-site horizontal tampering (`SEC-012`), CSV formula injection (`SEC-014`), unilateral resolution of admin-escalated cases (`FNC-012`) |
+| **TA-4: Deactivated / Terminated Staff Member** | Holds previously issued 12-hour bearer token | Continued access to `/api/ws`, `/api/monitoring/stream/{id}`, `/api/connectivity/cameras/{id}/stream/preview` (`SEC-011`); valid token survives password reset & logout (`SEC-010`) |
+| **TA-5: Malicious Local Host User / Compromised Camera or ONVIF Device** | Local shell access or control over a LAN camera/ONVIF responder/uploaded video | Reads `.env` (`0644`, `SEC-015`), reads `data/logs/frontend.log` bearer tokens (`SEC-010`), reads plaintext RTSP passwords from `/proc/<pid>/cmdline` (`SEC-013`), UTF-16 ONVIF XML/DTD DoS & FFmpeg playlist/SSRF (`SEC-016`), malicious `.pt` pickle RCE (`SEC-005`) |
+
+---
+
+## 3. STRIDE Threat Model Matrix
+
+| STRIDE Category | Concrete Threat Scenarios Observed in VIMAS | Implemented Controls | Verified Gaps / Finding IDs |
+|---|---|---|---|
+| **Spoofing** | Token forgery via `.env.example` placeholder `APP_SECRET`; first-user auto-admin race; online credential stuffing; stolen `?token=` from logs/browser `localStorage`; deactivated user reconnecting to WS/MJPEG | `scrypt` hashing, HMAC-SHA256 token verification, `User.is_active` check on HTTP `current_user` | `SEC-006`, `SEC-009`, `SEC-010`, `SEC-011` |
+| **Tampering** | Cross-user modification/review of private events (`PATCH /api/events/{id}`); tampering with `.pt` weights prior to SHA-256 check or post-registration; silently altering unhashed evidence files on disk; concurrent lost updates on F10 cases; deleting/pruning audit logs | Path containment to `models_dir`, `expected_sha256` field (misordered), F10 `expected_version` (non-atomic) | `SEC-002`, `SEC-005`, `DB-001`, `FNC-012`, `PRV-005` |
+| **Repudiation** | Failed logins omit source IP & attempted email; user admin CRUD lacks structured before/after audit; plate views/downloads/watchlist reads unaudited; `Bearer` case mismatch or deleted-user FK drops audit logs; audit logs mutable & hard-deletable | `capture_security_activity` HTTP write middleware, `AuditLog` table, `ReviewRecord` table | `SEC-009`, `PRV-005`, `FNC-012` |
+| **Information Disclosure** | Arbitrary file read under `storage_dir`/`phase5f_dataset_dir`; private job deletion (`SET NULL`) declassifying events/evidence/sightings/cases; 4 `viewer` plate-masking bypasses; RTSP passwords in `ps aux` & `cameras.last_error`; plaintext bearer token in `frontend.log:55`; world-readable `.env`; raw host paths & telemetry to `viewer`; user enumeration | F03 AES-256-GCM vault, `_assert_job_visible` (inconsistent), `mask_plate_for_viewer` (partial) | `SEC-001`, `SEC-002`, `SEC-003`, `SEC-010`, `SEC-012`, `SEC-013`, `SEC-015`, `PRV-001`, `PRV-006` |
+| **Denial of Service** | Starlette `1.10.0` multipart `punycode` event-loop stall (CVE-2026-155725); un-timeouted FFmpeg/AI worker IPC & >64 KiB `stderr` pipe deadlocks; uncached subprocess spawning on `/api/system/health` & `/api/vehicles/worker/status`; O(N²·M²) proximity loop; unthrottled `POST /api/security/activity` log flood; preview stream slot exhaustion; manual health check burst bypass; 3 GB analysis frame buffer | Stream cap (`max_active_preview_streams=4`), `max_upload_mb=500`, FIFO analysis queue | `SEC-008`, `PRF-001`, `PRF-002`, `PRF-004`, `PRF-005`, `FNC-007`, `FNC-010`, `FNC-011`, `PRV-005` |
+| **Elevation of Privilege** | Vite `6.4.5` unauthenticated RCE on `0.0.0.0` (CVE-2026-140097); `.pt` pickle RCE during registration validation; SSRF to loopback/cloud metadata via DNS (`resolve_dns=False`), `is_test_source`, or legacy `/api/cameras`; `operator` resolving admin-escalated cases; cross-site access without tenancy | Role-based `require_permission` / `require_admin`, F03 `validate_device_host` (incomplete) | `SEC-004`, `SEC-005`, `SEC-007`, `SEC-012`, `FNC-012` |
+
+---
+
+## 4. Detailed Security Audit Breakdown
+
+### 4.1 Identity, Authentication & Sessions (`SEC-006`, `SEC-009`, `SEC-010`, `SEC-011`)
+- **Bootstrap & Enumeration (`SEC-009`):** `POST /api/auth/register` grants `admin` without authentication or locking when `COUNT(users) == 0` (`auth.py:105-128`), allowing first-comer takeover and concurrent TOCTOU dual-admin creation. `POST /api/auth/check-availability` (`auth.py:46-81`) and pre-auth HTTP 409 checks in `register` (`auth.py:94-103`) allow unauthenticated enumeration of all usernames and emails; `login` (`auth.py:155-158`) short-circuits `scrypt` on missing/inactive users (timing oracle). Zero rate limiting, lockout, MFA, or IP logging exists on authentication endpoints [SRC-008, SRC-009].
+- **Custom Token Architecture & Leakage (`SEC-010`):** `core/security.py:25-39` signs a custom 2-part JSON+HMAC blob (`sub`, `exp`; 720 min default) with no `jti`, `iat`, `iss`, `aud`, refresh token, or revocation mechanism. `POST /api/auth/logout` is a server-side no-op (`auth.py:182-184`); admin password resets (`security.py:157-158`) do not revoke active tokens; admin user registration returns the newly created user's live token to the admin (`auth.py:142-146`). The SPA persists this token in `window.localStorage` (`api.ts:922-946`) and appends it as `?token=` to WebSocket, MJPEG, video, thumbnail, and evidence URLs (`api.ts:1110-1130,3328`; `LiveMonitor.tsx:1047-1070`). **Confirmed live leakage:** `data/logs/frontend.log:55` (permissions `0644`) contains a complete live signed access token in plaintext on `/api/analysis/<uuid>/thumbnail?token=<REDACTED_TOKEN>`.
+- **Deactivated User Access (`SEC-011`):** `/api/ws` (`main.py:436`), `/api/monitoring/stream/{camera_id}` (`monitoring.py:208`), and `/api/connectivity/cameras/{id}/stream/preview` (`connectivity.py:525`) check only `read_access_token(token)` without querying `User.is_active`, and `/api/ws` never re-checks expiration after handshake.
+- **Password Policy & Storage:** Only `min_length=10, max_length=256` (accepts whitespace/repeated chars); `scrypt` parameters (`n=2**14, r=8, p=1`) are hardcoded rather than encoded in the hash string (`core/security.py:8-17`); no self-service password change or reset exists.
+
+### 4.2 Authorization, Object-Level Access Control & Isolation (`SEC-001`, `SEC-002`, `SEC-003`, `SEC-012`, `PRV-001`)
+- **Arbitrary Managed-Storage Read (`SEC-001`):** `POST /api/observations/evidence` (`observations.py:826-865`) lets any `operator` register an `EvidenceAsset` with `job_id=None` and any relative `storage_key` under `storage` or `phase5f_dataset`, bypassing `_assert_job_visible` when fetched via `GET /api/observations/evidence/{id}/content` (`observations.py:875`).
+- **Cross-User Private-Job BOLA/IDOR (`SEC-002`, `SEC-003`):**
+  - `GET/PATCH /api/events*`, `POST /api/events/{id}/reviews`, `GET /api/observations/{events,evidence,reviews,export}`, `POST /api/observations/{events,detections/batch,reviews}`, and `GET /api/tracks/{id}` (`tr.job_id is None`) leak or allow tampering with other users' private analysis data.
+  - Because `Event.job_id`, `Detection.job_id`, `ObjectTrack.job_id`, `EvidenceAsset.job_id`, and `VehicleSighting.job_id` all declare `ondelete="SET NULL"`, deleting a private `VideoAnalysisJob` makes all surviving records and crop JPEGs globally visible to all users.
+- **Global Roles / Missing Site Tenancy (`SEC-012`):** Zero site-scoped RBAC exists across all 42 tables. `viewer` can read host OS/kernel/CPU/GPU/disk telemetry (`/api/system/health`), all `app_settings` (`/api/settings`), server filesystem `weights_path` (`/api/models`), worker host paths (`/api/vehicles/worker/status`), internal camera URIs/usernames/errors (`/api/cameras`), and internal case notes & staff rosters (`/api/cases*`). `Sidebar` (`ui.tsx:145`) hides Legacy Cameras from `operator`, while the backend permits `operator` full access (`permissions.py:34`).
+
+### 4.3 Input Handling, Injection, Deserialization & SSRF (`SEC-004`, `SEC-005`, `SEC-014`, `SEC-015`, `SEC-016`)
+- **SSRF & Arbitrary Local File Access (`SEC-004`):** `validate_device_host()` (`connectivity/security.py:240`) defaults to `resolve_dns=False` and **zero callers pass `resolve_dns=True`** (plus no IP pinning against DNS rebinding, IPv6 ULA `fd00:ec2::254` allowed). `is_test_source=True` overrides `ALLOW_LOOPBACK_TEST_SOURCES=False` in F03 & F09. Legacy `/api/cameras` (`cameras.py:32-60,113-125`) and `MonitoringService._source()` (`manager.py:207-244`) perform zero SSRF validation and zero directory confinement on `source_type="video"` (arbitrary local file existence oracle & OpenCV opening).
+- **Pickle Deserialization Before SHA-256 (`SEC-005`):** `ultralytics==8.4.225` forces `weights_only=False` (`ultralytics/utils/patches.py:248`). `POST /api/models/register` runs `validate_weights()` -> `YOLO(path)` *before* verifying `expected_sha256` (`models.py:249-250`); `load_model` and runtime sessions never verify stored `sha256` against disk files.
+- **CSV Formula Injection (`SEC-014`):** `export_vehicle_sightings_csv` (`vehicles/service.py:869-943`) performs zero formula escaping; `escape_csv_cell` (`search/service.py:114-124`, shared by F06/F07) replaces `\r`/`\n` with `" "` before checking `text[0]`, bypassed by leading whitespace/newlines.
+- **Parser, Header & Client Hardening (`SEC-015`, `SEC-016`):**
+  - Unescaped SQL `LIKE` wildcards in `search/service.py:467-497`, `security.py:216,255`, and `wall_query.py:373`.
+  - ONVIF XML parser (`onvif.py:112-128`) uses stdlib `ElementTree` with an ASCII-only byte regex (bypassable by UTF-16/UTF-32) and no nesting depth limit.
+  - FFmpeg/FFprobe invoked on untrusted uploads without `-protocol_whitelist file`.
+  - `PATCH /api/connectivity/recorders/{id}` (`connectivity.py:772-826`) omits the TLS verification/fingerprint pinning check enforced on create.
+  - FastAPI emits zero HTTP security headers (`CSP`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`) and serves `/docs`, `/redoc`, `/openapi.json` unauthenticated; 5 `target="_blank"` anchors in views omit `rel="noopener noreferrer"`; `Content-Disposition` headers strip only `"`, not `\r`/`\n`/`;`.
+
+### 4.4 Secret & Credential Management (`SEC-006`, `SEC-013`, `SEC-015`)
+- **Placeholder Secret Bypass (`SEC-006`):** `setup_linux.sh:9` copies `.env.example` containing `APP_SECRET=replace-with-a-random-secret-at-least-32-characters-long` (56 chars), which passes both `config.py:99` (checks only `"change-me-before-deployment"` in lowercase `"production"`) and F03 `_resolve_master_key_material()` (`connectivity/security.py:83-96`). F03 falls back to `APP_SECRET` when `DEVICE_CREDENTIAL_KEY` is unset, uses a static salt, ignores `key_fingerprint`, and has zero key-rotation support.
+- **Live `.env` Hygiene (`SEC-015`):** `.env` has permissions `-rw-r--r--` (`0644`, world-readable) and a 7-character `POSTGRES_PASSWORD` (flagged weak by safe programmatic check; value not reproduced).
+- **Credential Exposure (`SEC-013`):** F03 RTSP probe/preview (`rtsp.py:289,733`), NVR download (`nvr.py:474`), and F09 probes pass plaintext `rtsp://user:pass@host` in subprocess argv (`/proc/<pid>/cmdline`). Legacy `cameras.password_encrypted` derives a Fernet key from unsalted `SHA256(APP_SECRET)`, silently returns `None` on decryption failure, leaves query-string credentials unredacted (`cameras.py:88-96`), and persists unredacted `Connection failed: {exc}` into `cameras.last_error` (`cameras.py:125,170`). `OpenCVCameraSource` and `bulk_import.py:1532` emit unredacted exception/URI text.
+
+### 4.5 Software Supply Chain & Applicable CVEs (`SEC-007`, `SEC-008`, `DST-003`, `DST-007`)
+
+| Package | Exact Installed Version | Environment | Advisory / CVE | Verified Applicability to VIMAS |
+|---|---|---|---|---|
+| **`vite`** | `6.4.5` | `frontend/package-lock.json` | **CVE-2026-140097** (CVSS 9.1 Critical; CWE-116) [SRC-016] | **CONFIRMED APPLICABLE (`SEC-007`):** Affects `4.0.0–6.4.5` when dev server exposed via `--host`/`server.host`; VIMAS hardcodes `host: '0.0.0.0'` in `vite.config.ts:7` and `--host 0.0.0.0` in `package.json:7` (`start_linux.sh` overrides with `127.0.0.1`, but `npm run dev` exposes LAN RCE & arbitrary file read). |
+| **`starlette`** | `1.10.0` | `.venv` (backing FastAPI `0.165.0`) | **CVE-2026-155725 / GHSA-g2cf-gvmv-xqv6** (High) [SRC-017] | **CONFIRMED APPLICABLE (`SEC-008`):** Affects `<=1.10.0`; client-chosen `charset=punycode` in multipart uploads triggers quadratic event-loop DoS on VIMAS `/api/analysis` upload endpoints. |
+| **`cryptography`** | `45.0.7` | `.venv` | **CVE-2026-26007** (High, `<46.0.5`), **CVE-2026-39892** (Med, `45.0.0–46.0.6`), **CVE-2026-34073** (Low, `<46.0.6`) [SRC-018] | **INSTALLED VULNERABLE VERSION (`SEC-008`):** Direct call-path reachability via VIMAS's Fernet/AES-GCM usage is unconfirmed (SECT ECDSA/ECDH not directly called by VIMAS). |
+| **`torchvision`** / **`torch`** | `0.22.1+cpu` / `2.7.1+cpu` | `~/.venvs/vimas-yolo-cpu` | **CVE-2026-137507** (tar path traversal, `<0.29.2`), **CVE-2026-65918** (GIF heap read, `<=0.28.0`), **CVE-2025-63396** (profiler DoS) [SRC-019] | **INSTALLED VULNERABLE VERSION (`SEC-008`):** Direct call-path reachability via Ultralytics inference in VIMAS is unconfirmed. |
+| **`python-multipart`**, **`Pillow`**, **`onnxruntime`**, **`urllib3`**, **`rollup`**, **`esbuild`** | `0.0.34`, `13.0.0`, `1.32.0`, `2.8.0`, `4.67.4`, `0.25.12` | `.venv` / AI venvs / `frontend` | Checked against 2025–2026 advisories [SRC-018, SRC-019] | **No direct unpatched CVEs confirmed** for these exact installed versions as of `2026-12-24`. |
+| **Supply-Chain Hygiene** | Unpinned ranges in `requirements.txt` & `pyproject.toml`, zero Python lockfile, zero SBOM, unverified model downloads (`setup_vehicle_intelligence.py`, `fast-alpr`, `huggingface_hub`), zero CI scanning | Repo-wide | NIST SSDF / SPDX / CycloneDX [SRC-006, SRC-011] | **CONFIRMED GAP (`DST-007`, `PRV-004`):** Non-reproducible Python installs and unverified third-party weight fetches. |

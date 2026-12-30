@@ -22,6 +22,8 @@ import numpy as np
 
 from app.core.config import settings
 
+from .guard import guard_model_file
+from .offline_env import apply_offline_telemetry_env, build_offline_worker_env
 from .base import (
     BoundingBox,
     Detection,
@@ -70,8 +72,12 @@ def inspect_pt_weights(
             "Ultralytics is required to load YOLO models; install the 'ultralytics' package"
         )
 
+    # SEC-005: hash + opcode-scan the raw file BEFORE ultralytics/torch can unpickle it.
+    guard_model_file(path, expected_sha256)
+
     if has_inprocess_ultralytics():
         try:
+            apply_offline_telemetry_env(allow_downloads=settings.allow_runtime_model_downloads)
             from ultralytics import YOLO  # type: ignore[import-not-found]
 
             model = YOLO(str(path))
@@ -111,6 +117,8 @@ def inspect_pt_weights(
     ]
     if expected_sha256:
         cmd.extend(["--expected-sha256", expected_sha256])
+    if settings.allow_unsafe_pytorch_pickle:
+        cmd.append("--allow-unsafe-pickle")
 
     try:
         completed = subprocess.run(
@@ -119,6 +127,7 @@ def inspect_pt_weights(
             text=True,
             timeout=45,
             check=False,
+            env=build_offline_worker_env(allow_downloads=settings.allow_runtime_model_downloads),
         )
     except Exception as exc:
         raise ModelLoadError(f"Failed launching YOLO inspection worker: {exc}") from exc
@@ -162,7 +171,9 @@ class PTDetectionSession:
         iou_threshold: float = 0.45,
         image_size: int = 640,
         intra_threads: int | None = None,
+        expected_sha256: str | None = None,
     ) -> None:
+        self.expected_sha256 = expected_sha256
         self.model_path = str(model_path) if model_path is not None else None
         self.role = role
         self.confidence_threshold = float(confidence_threshold)
@@ -197,6 +208,9 @@ class PTDetectionSession:
         if not path.is_file():
             raise ModelLoadError(f"YOLO weights file does not exist: {path}")
 
+        # SEC-005: verify in the parent before spawning (the worker re-verifies independently).
+        guard_model_file(path, self.expected_sha256)
+
         worker_py = resolve_pt_worker_python()
         if worker_py is None:
             raise ModelDependencyError(
@@ -216,6 +230,10 @@ class PTDetectionSession:
                 "--role",
                 self.role,
             ]
+            if self.expected_sha256:
+                cmd.extend(["--expected-sha256", str(self.expected_sha256)])
+            if settings.allow_unsafe_pytorch_pickle:
+                cmd.append("--allow-unsafe-pickle")
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -223,6 +241,9 @@ class PTDetectionSession:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     bufsize=0,
+                    env=build_offline_worker_env(
+                        allow_downloads=settings.allow_runtime_model_downloads
+                    ),
                 )
             except Exception as exc:
                 raise ModelLoadError(f"Failed starting YOLO .pt worker: {exc}") from exc

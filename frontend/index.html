@@ -1,6 +1,5 @@
-
 <!doctype html>
-<html lang="en">
+<html lang="en" data-boot-state="loading">
 
   <head>
 
@@ -41,13 +40,232 @@
       content="noindex, nofollow"
     />
 
+    <link
+      rel="preload"
+      as="image"
+      href="/assets/vimas/login/home-monitoring.webp"
+      type="image/webp"
+    />
+
     <title>
       VIMAS · Video Intelligence
     </title>
 
+    <!-- Pre-paint theme, accessibility & locale hydration (self-hosted, CSP script-src 'self' compliant) -->
+    <script src="/boot-init.js"></script>
+
+    <!-- Self-contained critical boot loader styles (zero external CSS dependency) -->
+    <style id="vimas-boot-style">
+      :root {
+        --boot-bg: #eef0fa;
+        --boot-bg-gradient: linear-gradient(135deg, #eaecff 0%, #f5f6fc 48%, #e4f2ff 100%);
+        --boot-surface: rgba(255, 255, 255, 0.86);
+        --boot-border: rgba(105, 101, 223, 0.22);
+        --boot-text: #22243a;
+        --boot-muted: #666b85;
+        --boot-primary: #6965df;
+        --boot-primary-gradient: linear-gradient(135deg, #6965df 0%, #8b5cf6 100%);
+        --boot-shadow: 0 22px 54px rgba(31, 38, 72, 0.14), 0 6px 16px rgba(31, 38, 72, 0.07);
+      }
+
+      :root[data-theme='dark'] {
+        --boot-bg: #0d101b;
+        --boot-bg-gradient: linear-gradient(135deg, #0a0d1a 0%, #141930 50%, #0d192e 100%);
+        --boot-surface: rgba(24, 30, 49, 0.9);
+        --boot-border: rgba(148, 163, 184, 0.24);
+        --boot-text: #eff0ff;
+        --boot-muted: #a4aac3;
+        --boot-primary: #8b82ff;
+        --boot-primary-gradient: linear-gradient(135deg, #7c73f2 0%, #38bdf8 100%);
+        --boot-shadow: 0 26px 60px rgba(0, 0, 0, 0.48), 0 6px 18px rgba(0, 0, 0, 0.28);
+      }
+
+      html[data-boot-state='loading'],
+      html[data-boot-state='loading'] body {
+        margin: 0;
+        min-height: 100%;
+        background: var(--boot-bg-gradient);
+        background-color: var(--boot-bg);
+        color: var(--boot-text);
+        overflow: hidden;
+      }
+
+      /* Keep #root mounted so CSS and layout compute truthfully behind the splash,
+         but prevent accidental interaction or visual bleed before styles are verified. */
+      html[data-boot-state='loading'] #root {
+        opacity: 0;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      html[data-boot-state='ready'] #root,
+      html[data-boot-state='ready-fallback'] #root {
+        opacity: 1;
+        transition: opacity 0.22s ease;
+      }
+
+      #vimas-boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--boot-bg-gradient);
+        background-color: var(--boot-bg);
+        color: var(--boot-text);
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        opacity: 1;
+        transition: opacity 0.26s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.26s ease;
+      }
+
+      #vimas-boot-splash.is-dismissing {
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+      }
+
+      .vimas-boot-card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        min-width: min(310px, 100%);
+        padding: 36px 42px;
+        border-radius: 20px;
+        background: var(--boot-surface);
+        border: 1px solid var(--boot-border);
+        box-shadow: var(--boot-shadow);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        text-align: center;
+      }
+
+      .vimas-boot-emblem {
+        position: relative;
+        width: 58px;
+        height: 58px;
+        border-radius: 16px;
+        display: grid;
+        place-items: center;
+        background: var(--boot-primary-gradient);
+        color: #ffffff;
+        box-shadow: 0 10px 26px rgba(105, 101, 223, 0.34);
+      }
+
+      .vimas-boot-orbit {
+        position: relative;
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        border: 2.5px solid rgba(128, 128, 160, 0.22);
+        border-top-color: var(--boot-primary);
+        animation: vimas-boot-spin 0.85s linear infinite;
+      }
+
+      .vimas-boot-title {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: 0.16em;
+        color: var(--boot-text);
+      }
+
+      .vimas-boot-status {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--boot-muted);
+        min-height: 18px;
+      }
+
+      .vimas-boot-bar {
+        position: relative;
+        width: 180px;
+        height: 4px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: rgba(128, 128, 160, 0.2);
+      }
+
+      .vimas-boot-bar-fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 45%;
+        border-radius: inherit;
+        background: var(--boot-primary-gradient);
+        animation: vimas-boot-sweep 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+
+      @keyframes vimas-boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      @keyframes vimas-boot-sweep {
+        0% {
+          transform: translateX(-110%);
+        }
+        100% {
+          transform: translateX(250%);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .vimas-boot-orbit,
+        .vimas-boot-bar-fill {
+          animation: none;
+        }
+        .vimas-boot-bar-fill {
+          width: 100%;
+          opacity: 0.65;
+        }
+        #vimas-boot-splash {
+          transition: opacity 0.12s linear;
+        }
+      }
+    </style>
+
+    <noscript>
+      <style>
+        #vimas-boot-splash { display: none !important; }
+        html[data-boot-state='loading'] #root { opacity: 1 !important; pointer-events: auto !important; }
+      </style>
+    </noscript>
+
   </head>
 
   <body>
+
+    <div
+      id="vimas-boot-splash"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      data-no-translate="true"
+    >
+      <div class="vimas-boot-card">
+        <div class="vimas-boot-emblem" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <path d="m14.31 8 5.74 9.94"></path>
+            <path d="M9.69 8h11.48"></path>
+            <path d="m7.38 12 5.74-9.94"></path>
+            <path d="M9.69 16 3.95 6.06"></path>
+            <path d="M14.31 16H2.83"></path>
+            <path d="m16.62 12-5.74 9.94"></path>
+          </svg>
+        </div>
+        <strong class="vimas-boot-title">VIMAS</strong>
+        <span class="vimas-boot-orbit" aria-hidden="true"></span>
+        <p id="vimas-boot-status" class="vimas-boot-status">Preparing interface…</p>
+        <div class="vimas-boot-bar" aria-hidden="true">
+          <span class="vimas-boot-bar-fill"></span>
+        </div>
+      </div>
+    </div>
 
     <div id="root"></div>
 

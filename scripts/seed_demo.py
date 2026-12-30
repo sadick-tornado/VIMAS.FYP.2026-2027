@@ -1,29 +1,133 @@
 """Insert clearly marked VIMAS demonstration content; safe to run repeatedly."""
-import os,sys
+import os
+import sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"backend"))
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+
 from app.core.security import hash_password
-from app.database.models import User,Site,Camera,MonitoringRule,Zone,Event
+from app.database.models import Camera, Event, MonitoringRule, Site, User, Zone
 from app.database.session import SessionLocal
 
-def seed():
-    with SessionLocal() as db:
-        email=os.getenv("DEMO_ADMIN_EMAIL","demo.admin@vimas.local").lower()
-        user=db.query(User).filter(User.email==email).first()
+
+def seed(session_factory=None) -> dict[str, str]:
+    factory = session_factory or SessionLocal
+    with factory() as db:
+        email = os.getenv("DEMO_ADMIN_EMAIL", "demo.admin@vimas.local").lower()
+        user = db.query(User).filter(User.email == email).first()
         if not user:
-            password=os.getenv("DEMO_ADMIN_PASSWORD")
-            if not password:raise RuntimeError("Set DEMO_ADMIN_PASSWORD before seeding the demo account")
-            user=User(name="Demo Operator",email=email,password_hash=hash_password(password),role="admin");db.add(user);db.flush()
-        site=db.query(Site).filter(Site.name=="DEMO DATA — Example Facility").first()
-        if not site:db.add(Site(name="DEMO DATA — Example Facility",facility_type="Office",timezone="UTC"))
-        camera=db.query(Camera).filter(Camera.name=="DEMO DATA — Disconnected sample camera").first()
+            password = os.getenv("DEMO_ADMIN_PASSWORD")
+            if not password:
+                raise RuntimeError("Set DEMO_ADMIN_PASSWORD before seeding the demo account")
+            user = User(
+                name="Demo Operator",
+                email=email,
+                password_hash=hash_password(password),
+                role="admin",
+            )
+            db.add(user)
+            db.flush()
+
+        site = (
+            db.query(Site)
+            .filter((Site.code == "DEMO-HQ") | (Site.name == "DEMO DATA — Example Facility"))
+            .first()
+        )
+        if not site:
+            site = Site(
+                code="DEMO-HQ",
+                name="DEMO DATA — Example Facility",
+                facility_type="OFFICE",
+                timezone="Africa/Dar_es_Salaam",
+                created_by_id=user.id,
+            )
+            db.add(site)
+            db.flush()
+
+        camera = (
+            db.query(Camera)
+            .filter(Camera.name == "DEMO DATA — Disconnected sample camera")
+            .first()
+        )
         if not camera:
-            camera=Camera(name="DEMO DATA — Disconnected sample camera",source_type="webcam",source_uri="999",location="Sample area",description="Illustrative only; this source is not claimed to be connected.",enabled=False,status="unknown");db.add(camera);db.flush()
-        rule=db.query(MonitoringRule).filter(MonitoringRule.name=="DEMO DATA — Sample restricted-zone rule").first()
+            camera = Camera(
+                name="DEMO DATA — Disconnected sample camera",
+                source_type="webcam",
+                source_uri="999",
+                location="Sample area",
+                description="Illustrative only; this source is not claimed to be connected.",
+                enabled=False,
+                status="unknown",
+                site_id=site.id,
+            )
+            db.add(camera)
+            db.flush()
+
+        zone = db.query(Zone).filter(Zone.name == "DEMO DATA — Example zone").first()
+        if not zone:
+            zone = Zone(
+                name="DEMO DATA — Example zone",
+                camera_id=camera.id,
+                zone_type="restricted",
+                polygon=[[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]],
+                description="Clearly marked demonstration geometry",
+                enabled=False,
+            )
+            db.add(zone)
+            db.flush()
+
+        rule = (
+            db.query(MonitoringRule)
+            .filter(MonitoringRule.name == "DEMO DATA — Sample restricted-zone rule")
+            .first()
+        )
         if not rule:
-            rule=MonitoringRule(name="DEMO DATA — Sample restricted-zone rule",rule_type="restricted_zone",description="Example configuration only; does not generate events without actual detections.",camera_ids=[camera.id],target_classes=["person"],severity="attention",cooldown_seconds=60,enabled=False);db.add(rule);db.flush()
-        if not db.query(Zone).filter(Zone.name=="DEMO DATA — Example zone").first():db.add(Zone(name="DEMO DATA — Example zone",camera_id=camera.id,zone_type="restricted",polygon=[[.1,.1],[.9,.1],[.9,.9],[.1,.9]],description="Clearly marked demonstration geometry",enabled=False))
-        if not db.query(Event).filter(Event.title=="DEMO DATA — Illustrative sample event").first():db.add(Event(camera_id=camera.id,rule_id=rule.id,title="DEMO DATA — Illustrative sample event",explanation="This is seeded demonstration content, not a camera detection or incident.",severity="informational",status="archived",is_demo=True,metadata_json={"notice":"DEMO DATA — not generated by inference"}))
+            rule = MonitoringRule(
+                name="DEMO DATA — Sample restricted-zone rule",
+                rule_type="restricted_zone",
+                description="Example configuration only; does not generate events without actual detections.",
+                camera_ids=[camera.id],
+                zone_id=zone.id,
+                target_classes=["person"],
+                severity="attention",
+                cooldown_seconds=60,
+                enabled=False,
+            )
+            db.add(rule)
+            db.flush()
+
+        event = (
+            db.query(Event)
+            .filter(Event.title == "DEMO DATA — Illustrative sample event")
+            .first()
+        )
+        if not event:
+            event = Event(
+                site_id=site.id,
+                camera_id=camera.id,
+                rule_id=rule.id,
+                title="DEMO DATA — Illustrative sample event",
+                explanation="This is seeded demonstration content, not a camera detection or incident.",
+                severity="informational",
+                status="archived",
+                is_demo=True,
+                metadata_json={"notice": "DEMO DATA — not generated by inference"},
+            )
+            db.add(event)
+            db.flush()
+
         db.commit()
+        ids = {
+            "user_id": str(user.id),
+            "site_id": str(site.id),
+            "camera_id": str(camera.id),
+            "zone_id": str(zone.id),
+            "rule_id": str(rule.id),
+            "event_id": str(event.id),
+        }
     print("Demo records seeded without overwriting existing user or site data.")
-if __name__=="__main__":seed()
+    return ids
+
+
+if __name__ == "__main__":
+    seed()

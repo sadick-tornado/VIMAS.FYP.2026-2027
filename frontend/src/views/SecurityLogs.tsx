@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AlertTriangle, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 
 import { api, type SecurityLog } from '../services/api';
-import { EmptyState, LoadingIndicator, Notice, PageTitle } from '../components/ui';
+import { EmptyState, LoadingIndicator, Notice, SecondaryHeader, type SubTab } from '../components/ui';
+import { useConfirm } from '../components/ConfirmDialog';
 
 function formatDate(value: string): string {
   const date = new Date(value);
@@ -19,6 +20,7 @@ function detailsText(details: SecurityLog['details']): string {
 }
 
 export default function SecurityLogs() {
+  const confirm = useConfirm();
   const [type, setType] = useState<'audit' | 'system'>('audit');
   const [level, setLevel] = useState('');
   const [search, setSearch] = useState('');
@@ -64,7 +66,15 @@ export default function SecurityLogs() {
   };
 
   const purgeExpired = async () => {
-    if (!window.confirm(`Permanently remove audit and system logs older than ${retentionDays} days?`)) return;
+    const confirmed = await confirm({
+      title: 'Purge expired security logs?',
+      message: `Permanently remove audit and system log entries older than ${retentionDays} days?`,
+      consequences: 'Purged log records cannot be restored once removed.',
+      confirmLabel: 'Purge Expired Logs',
+      cancelLabel: 'Keep Logs',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setError('');
     setNotice('');
     try {
@@ -79,23 +89,31 @@ export default function SecurityLogs() {
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + entries.length, total);
 
+  const logTabs: SubTab<'audit' | 'system'>[] = [
+    { id: 'audit', label: 'User & Security Activity', icon: ShieldCheck, badge: type === 'audit' ? total : undefined },
+    { id: 'system', label: 'Backend Errors & Crashes', icon: AlertTriangle, badge: type === 'system' ? total : undefined },
+  ];
+
   return (
     <div className="view security-view">
-      <PageTitle
-        eyebrow="SECURITY & OPERATIONS"
-        title="Security & system logs"
-        subtitle="Review account activity separately from camera detection events, and inspect backend errors."
+      <SecondaryHeader<'audit' | 'system'>
+        tabs={logTabs}
+        activeTab={type}
+        onTabChange={(selectedType) => {
+          setType(selectedType);
+          setOffset(0);
+        }}
         actions={(
-          <>
-            <button type="button" className="button button-secondary" onClick={() => void load()} disabled={busy}>
-              <RefreshCw size={15} className={busy ? 'spin' : ''} />
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <button type="button" className="button button-secondary button-sm" onClick={() => void load()} disabled={busy}>
+              <RefreshCw size={14} className={busy ? 'spin' : ''} />
               Refresh
             </button>
-            <button type="button" className="button button-danger" onClick={() => void purgeExpired()} disabled={busy}>
-              <Trash2 size={15} />
+            <button type="button" className="button button-danger button-sm" onClick={() => void purgeExpired()} disabled={busy}>
+              <Trash2 size={14} />
               Purge expired
             </button>
-          </>
+          </div>
         )}
       />
 
@@ -107,14 +125,6 @@ export default function SecurityLogs() {
       {notice && <Notice kind="success">{notice}</Notice>}
 
       <section className="panel security-logs-panel">
-        <div className="security-log-tabs" role="tablist" aria-label="Security log type">
-          <button type="button" role="tab" aria-selected={type === 'audit'} className={type === 'audit' ? 'active' : ''} onClick={() => { setType('audit'); setOffset(0); }}>
-            User & security activity
-          </button>
-          <button type="button" role="tab" aria-selected={type === 'system'} className={type === 'system' ? 'active' : ''} onClick={() => { setType('system'); setOffset(0); }}>
-            Backend errors
-          </button>
-        </div>
 
         <div className="security-logs-toolbar">
           <div>

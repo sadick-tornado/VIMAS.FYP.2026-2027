@@ -62,7 +62,9 @@ except ImportError:  # pragma: no cover - direct CLI execution
     from validate_dataset import CANONICAL_CLASSES
 
 DEFAULT_EXPECTED_ONNX_SHA256 = "b9c6421f5666ce9f1664dc1d304f47d3be859552df87332226b99baa9deeffa9"
-DEFAULT_DATASET_DIR = Path("/home/sadickgalole/datasets/dfire_grouped")
+DEFAULT_DATASET_DIR = Path(
+    os.environ.get("VIMAS_DFIRE_DATASET_DIR", str(Path.home() / "datasets" / "dfire_grouped"))
+).expanduser()
 DEFAULT_BENCHMARK_ROOT = Path.home() / "vimas-benchmarks" / "phase5e"
 DEFAULT_INTRA_THREADS = (1, 2, 4)
 EXPECTED_STATIC_INPUT_SHAPE = [1, 3, 640, 640]
@@ -525,7 +527,7 @@ def select_benchmark_validation_samples(
     if not ds_root.is_dir():
         raise FileNotFoundError(
             f"Local grouped dataset directory not found: {ds_root}\n"
-            "Verify that /home/sadickgalole/datasets/dfire_grouped exists locally or pass --dataset <dir>. "
+            "Verify that ~/datasets/dfire_grouped exists locally, set VIMAS_DFIRE_DATASET_DIR, or pass --dataset <dir>. "
             "Do NOT re-download the 2.91 GB archive unnecessarily."
         )
 

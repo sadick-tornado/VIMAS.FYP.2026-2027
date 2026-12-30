@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "example_only": true,
   "dataset_name": "ILLUSTRATIVE_EXAMPLE_TEMPLATE_NOT_REAL_DATA",
-  "dataset_source": "PLACEHOLDER: Example structure only — replace video_path entries with actual locally stored recordings under /home/sadickgalole/datasets/vimas_fire_smoke_videos/.",
+  "dataset_source": "PLACEHOLDER: Example structure only — replace video_path entries with actual locally stored recordings under ~/datasets/vimas_fire_smoke_videos/ (or PHASE5F_DATASET_DIR).",
   "collection_date": "2026-12-06",
   "split": "calibration",
   "annotation_notes": "Illustrative manifest demonstrating fire-only, smoke-only, mixed fire+smoke, and steam hard-negative timeline entries. Never treat example entries as real evaluation data.",

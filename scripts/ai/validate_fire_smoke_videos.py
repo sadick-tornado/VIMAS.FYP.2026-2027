@@ -69,7 +69,9 @@ except ImportError:  # pragma: no cover - direct CLI execution
     from evaluate_fire_smoke import CLASS_NAMES
     from train_fire_smoke import atomic_write_json, atomic_write_text, sha256_file
 
-DEFAULT_VIDEO_DATASET_DIR = Path("/home/sadickgalole/datasets/vimas_fire_smoke_videos")
+DEFAULT_VIDEO_DATASET_DIR = Path(
+    os.environ.get("PHASE5F_DATASET_DIR", str(Path.home() / "datasets" / "vimas_fire_smoke_videos"))
+).expanduser()
 DEFAULT_PHASE5F_OUTPUT_ROOT = Path.home() / "vimas-benchmarks" / "phase5f"
 VALID_SPLITS = frozenset({"calibration", "test"})
 VALID_SCENE_CATEGORIES = frozenset({"fire", "smoke", "both", "negative", "hard_negative"})
@@ -1379,27 +1381,61 @@ def _compute_runtime_summary(
 
 
 def _draw_detections_on_frame(frame: np.ndarray, detections: list[dict[str, Any]], banner: str) -> np.ndarray:
+    try:
+        from app.services.ai.overlay import (
+            COLOR_FIRE_BGR,
+            COLOR_SMOKE_BGR,
+            draw_frame_telemetry_hud,
+            draw_professional_detections,
+        )
+
+        canvas = draw_professional_detections(
+            frame,
+            detections,
+            default_model_role="fire_smoke",
+            top_safe_y=46,
+        )
+        classes = {str(d.get("class_name", "")).upper() for d in detections}
+        accent = (
+            COLOR_FIRE_BGR
+            if "FIRE" in classes
+            else (COLOR_SMOKE_BGR if "SMOKE" in classes else (233, 165, 14))
+        )
+        draw_frame_telemetry_hud(
+            canvas,
+            primary_text=banner,
+            status_text=f"{len(detections)} DET" if detections else "CLEAR",
+            accent_bgr=accent,
+        )
+        return canvas
+    except Exception:
+        pass
+
     canvas = frame.copy()
     h, w = canvas.shape[:2]
-    cv2.rectangle(canvas, (0, 0), (w, 34), (20, 22, 28), -1)
-    cv2.putText(canvas, banner, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 245), 1, cv2.LINE_AA)
+    cv2.rectangle(canvas, (0, 0), (w, 34), (16, 22, 32), -1)
+    cv2.putText(canvas, banner, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (240, 244, 248), 1, cv2.LINE_AA)
     for det in detections:
         b = det["bbox"]
         x1, y1 = max(0, int(b["x1"] * w)), max(0, int(b["y1"] * h))
         x2, y2 = min(w - 1, int(b["x2"] * w)), min(h - 1, int(b["y2"] * h))
         cname = str(det["class_name"]).upper()
-        color = (30, 69, 255) if cname == "FIRE" else (35, 165, 245)
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
-        cv2.putText(
-            canvas,
-            f"{cname} {det['confidence']*100:.1f}%",
-            (x1, max(48, y1 - 6)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            color,
-            2,
-            cv2.LINE_AA,
-        )
+        color = (58, 69, 255) if cname == "FIRE" else (11, 158, 245)
+        arm = max(8, min(22, min(x2 - x1, y2 - y1) // 4))
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+        for p1, p2 in (
+            ((x1, y1), (x1 + arm, y1)), ((x1, y1), (x1, y1 + arm)),
+            ((x2, y1), (x2 - arm, y1)), ((x2, y1), (x2, y1 + arm)),
+            ((x1, y2), (x1 + arm, y2)), ((x1, y2), (x1, y2 - arm)),
+            ((x2, y2), (x2 - arm, y2)), ((x2, y2), (x2, y2 - arm)),
+        ):
+            cv2.line(canvas, p1, p2, color, 3, cv2.LINE_AA)
+        label = f"{cname} {int(round(det['confidence']*100))}%"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)
+        ly = max(40, y1 - th - 10)
+        cv2.rectangle(canvas, (x1, ly), (min(w - 1, x1 + tw + 12), ly + th + 10), (16, 22, 32), -1)
+        cv2.rectangle(canvas, (x1, ly), (x1 + 3, ly + th + 10), color, -1)
+        cv2.putText(canvas, label, (x1 + 7, ly + th + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (248, 250, 252), 1, cv2.LINE_AA)
     return canvas
 
 

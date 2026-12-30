@@ -387,6 +387,8 @@ def test_batch_upload_isolation_queue_controls_human_review_and_phase5f_export(
 
     monkeypatch.setattr(settings, "storage_dir", storage_dir)
     monkeypatch.setattr(settings, "models_dir", models_dir)
+    # Multi-model pipeline stub test writes plain bytes to yolo26n.pt with mocked inspect_pt_weights (SEC-005).
+    monkeypatch.setattr(settings, "allow_unsafe_pytorch_pickle", True)
     monkeypatch.setattr(settings, "phase5f_dataset_dir", ds_root)
 
     # Use isolated test AnalysisManager bound to the active test client SQLite session factory
@@ -517,9 +519,16 @@ def test_batch_upload_isolation_queue_controls_human_review_and_phase5f_export(
         norm_job = next(j for j in imp_jobs if j["is_normalized_processing_copy"])
         orig_ds_job = next(j for j in imp_jobs if not j["is_normalized_processing_copy"])
 
-        # Cancel & remove one queued dataset job -> verify dataset file on disk is untouched!
-        raw_norm_file = Path(norm_job["original_video_path"])
-        eff_norm_file = Path(norm_job["effective_processing_path"])
+        # Cancel & remove one queued dataset job -> verify API scrubs absolute host paths (SEC-016)
+        # while the real dataset files on disk remain completely untouched!
+        from app.services.analysis.jobs import analysis_manager as _am
+
+        assert not Path(norm_job["original_video_path"]).is_absolute()
+        assert not Path(norm_job["effective_processing_path"]).is_absolute()
+        internal_norm = _am.get(norm_job["id"])
+        assert internal_norm is not None
+        raw_norm_file = Path(internal_norm.original_video_path)
+        eff_norm_file = Path(internal_norm.effective_processing_path)
         removed = client.delete(f"/api/analysis/queue/{norm_job['id']}", headers=headers)
         assert removed.status_code == 200
         assert raw_norm_file.is_file() and eff_norm_file.is_file()
@@ -555,16 +564,14 @@ def test_batch_upload_isolation_queue_controls_human_review_and_phase5f_export(
         # 5. Both source-video (including imported dataset .avi transcoded cleanly to H.264 cache) & annotated-video stream with Range
         src_stream = client.get(
             f"/api/analysis/{orig_ds_job['id']}/source-video",
-            params={"token": token},
-            headers={"Range": "bytes=0-63"},
+            headers={"Authorization": f"Bearer {token}", "Range": "bytes=0-63"},
         )
         assert src_stream.status_code in (200, 206)
         assert src_stream.headers["content-type"] == "video/mp4"
 
         ann_stream = client.get(
             f"/api/analysis/{orig_ds_job['id']}/annotated-video",
-            params={"token": token},
-            headers={"Range": "bytes=0-63"},
+            headers={"Authorization": f"Bearer {token}", "Range": "bytes=0-63"},
         )
         assert ann_stream.status_code in (200, 206)
         assert ann_stream.headers["content-type"] == "video/mp4"
@@ -604,7 +611,9 @@ def test_batch_upload_isolation_queue_controls_human_review_and_phase5f_export(
         assert len(q_after["jobs"]) == 0
         hist = client.get("/api/analysis", headers=headers).json()
         assert hist["count"] == 2
-        assert Path(orig_ds_job["original_video_path"]).is_file()
+        assert not Path(orig_ds_job["original_video_path"]).is_absolute()
+        internal_orig = local_mgr.get(orig_ds_job["id"])
+        assert internal_orig is not None and Path(internal_orig.original_video_path).is_file()
     finally:
         local_mgr.shutdown()
 
@@ -750,6 +759,8 @@ def test_simultaneous_multi_model_video_analysis_merges_general_and_fire_smoke(
 
     monkeypatch.setattr(settings, "storage_dir", storage_dir)
     monkeypatch.setattr(settings, "models_dir", models_dir)
+    # Multi-model pipeline stub test writes plain bytes to yolo26n.pt with mocked inspect_pt_weights (SEC-005).
+    monkeypatch.setattr(settings, "allow_unsafe_pytorch_pickle", True)
 
     local_mgr = AnalysisManager(
         workers=1,

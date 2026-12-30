@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,13 +11,22 @@ from queue import Queue, Empty, Full
 from threading import Condition, Event, Thread, RLock
 from time import monotonic
 from typing import Callable, Iterator
+from uuid import uuid4
 import logging
 import math
 
 from sqlalchemy import select
 
+from app.services.cameras.source_policy import SourcePolicyError, runtime_address
+from app.core.ai_containment import (
+    build_ai_containment_summary,
+    resolve_effective_make_model_enabled,
+)
 from app.core.config import settings
-from app.core.security import decrypt_secret
+from app.services.connectivity.security import (
+    redact_secrets,
+    resolve_camera_credentials,
+)
 from app.database.models import (
     Camera,
     Event as Incident,
@@ -30,6 +40,11 @@ from app.services.ai.yolo import YOLODetectionModel
 from app.services.cameras.source import OpenCVCameraSource
 from app.services.cameras.worker import CameraWorker, CameraWorkerPool
 from app.services.monitoring.tracking import CentroidTracker
+from app.services.observations.service import (
+    EvidenceType,
+    ingest_live_monitoring_trigger_observations,
+    register_evidence_asset,
+)
 from app.services.rules.engine import RuleEngine
 
 
@@ -44,6 +59,7 @@ class CameraPipeline:
     camera_name: str
     source: OpenCVCameraSource
     worker: CameraWorker
+    camera_inventory_id: str | None = None
 
     frame_queue: Queue = field(
         default_factory=lambda: Queue(maxsize=1)
@@ -54,6 +70,7 @@ class CameraPipeline:
 
     status: str = "connecting"
     last_error: str | None = None
+    extra_secrets: tuple[str | None, str | None] = (None, None)
 
     # Preview state is bounded to one latest encoded frame per camera.
     stream_condition: Condition = field(
@@ -63,6 +80,21 @@ class CameraPipeline:
     latest_jpeg: bytes | None = None
     frame_sequence: int = 0
     stream_subscribers: int = 0
+
+    # Optional untouched original (raw) live preview buffer — encoded ONLY when raw subscribers exist
+    latest_raw_jpeg: bytes | None = None
+    raw_frame_sequence: int = 0
+    raw_stream_subscribers: int = 0
+
+    # Role-masked (plate-blurred & label-masked) live preview buffer for viewers lacking vehicles.read_full
+    latest_masked_jpeg: bytes | None = None
+    masked_frame_sequence: int = 0
+    masked_stream_subscribers: int = 0
+
+    # Bounded rolling history of recent live detection frames for Contextual Video Overlay warm-start
+    recent_detection_frames: deque = field(
+        default_factory=lambda: deque(maxlen=60)
+    )
 
 
 class MonitoringService:
@@ -74,6 +106,7 @@ class MonitoringService:
         event_callback: EventCallback | None = None,
     ):
         self._lock = RLock()
+        self._max_cameras = max_cameras
 
         self._pool = CameraWorkerPool(
             max_workers=max_cameras,
@@ -88,6 +121,9 @@ class MonitoringService:
         self._fire_smoke_enabled_override: bool | None = None
         self._loaded_models_info: list[dict] = []
         self._selected_model_ids: list[str] = []
+        self._general_model_cfg: dict | None = None
+        self._fire_model_cfg: dict | None = None
+        self._session_id: str = ""
 
         self._engine = RuleEngine()
         self._started_at: datetime | None = None
@@ -96,6 +132,45 @@ class MonitoringService:
         self._running = False
         self._rules: list[dict] = []
         self._zones: list[dict] = []
+        self._vehicle_intelligence_cfg: dict = {
+            "enabled": settings.vehicle_intelligence_enabled,
+            "anpr_enabled": settings.vehicle_anpr_enabled,
+            "ocr_model": settings.vehicle_ocr_model,
+            "attributes_enabled": settings.vehicle_attributes_enabled,
+            "make_model_enabled": resolve_effective_make_model_enabled(settings.vehicle_make_model_enabled),
+        }
+        # Runtime-configurable inference & recording settings (updated from AppSetting via PUT /api/settings)
+        self._runtime_inference_cfg: dict = {
+            "confidence_threshold": float(settings.confidence_threshold),
+            "frame_interval": float(settings.frame_interval),
+            "fire_smoke_enabled": bool(settings.fire_smoke_enabled),
+            "fire_smoke_interval": float(settings.fire_smoke_interval),
+        }
+        self._runtime_recording_cfg: dict = {
+            "pre_event_seconds": int(settings.pre_event_seconds),
+            "post_event_seconds": int(settings.post_event_seconds),
+        }
+
+    def apply_runtime_settings(
+        self,
+        *,
+        inference=None,
+        recording=None,
+    ) -> None:
+        """Apply persisted AppSetting inference/recording settings into live monitoring."""
+        with self._lock:
+            if inference is not None:
+                self._runtime_inference_cfg = {
+                    "confidence_threshold": float(inference.confidence_threshold),
+                    "frame_interval": max(0.1, float(inference.frame_interval)),
+                    "fire_smoke_enabled": bool(inference.fire_smoke_enabled),
+                    "fire_smoke_interval": max(0.2, float(inference.fire_smoke_interval)),
+                }
+            if recording is not None:
+                self._runtime_recording_cfg = {
+                    "pre_event_seconds": max(1, int(recording.pre_event_seconds)),
+                    "post_event_seconds": max(1, int(recording.post_event_seconds)),
+                }
 
     @property
     def running(self) -> bool:
@@ -125,6 +200,13 @@ class MonitoringService:
                 "detection_mode": det_mode,
                 "active_models": list(self._loaded_models_info),
                 "selected_model_ids": list(self._selected_model_ids),
+                "vehicle_intelligence": {
+                    **self._vehicle_intelligence_cfg,
+                    "make_model_enabled": resolve_effective_make_model_enabled(
+                        self._vehicle_intelligence_cfg.get("make_model_enabled")
+                    ),
+                },
+                "ai_provenance": build_ai_containment_summary(),
                 "active_cameras": [
                     {
                         "id": pipeline.camera_id,
@@ -141,6 +223,36 @@ class MonitoringService:
                 ),
             }
 
+    def configure_vehicle_intelligence(
+        self,
+        *,
+        enabled: bool | None = None,
+        anpr_enabled: bool | None = None,
+        ocr_model: str | None = None,
+        attributes_enabled: bool | None = None,
+        make_model_enabled: bool | None = None,
+    ) -> dict:
+        """Hot-toggle Vehicle Intelligence & ANPR stages for live camera streams."""
+        with self._lock:
+            if enabled is not None:
+                self._vehicle_intelligence_cfg["enabled"] = bool(enabled)
+            if anpr_enabled is not None:
+                self._vehicle_intelligence_cfg["anpr_enabled"] = bool(anpr_enabled)
+            if ocr_model in {"cct-s-v2-global-model", "cct-xs-v2-global-model"}:
+                self._vehicle_intelligence_cfg["ocr_model"] = ocr_model
+            if attributes_enabled is not None:
+                self._vehicle_intelligence_cfg["attributes_enabled"] = bool(attributes_enabled)
+            if make_model_enabled is not None:
+                self._vehicle_intelligence_cfg["make_model_enabled"] = resolve_effective_make_model_enabled(
+                    make_model_enabled
+                )
+            return self.status()
+
+    def set_event_callback(self, callback: EventCallback | None) -> None:
+        """Thread-safely register or clear the live WebSocket broadcast callback."""
+        with self._lock:
+            self._event_callback = callback
+
     def has_pipeline(self, camera_id: str) -> bool:
         """Return whether a camera currently has an active pipeline."""
 
@@ -152,25 +264,32 @@ class MonitoringService:
             )
 
     @staticmethod
-    def _source(camera: Camera) -> OpenCVCameraSource:
+    def _source(
+        camera: Camera,
+        db=None,
+    ) -> tuple[OpenCVCameraSource, tuple[str | None, str | None]]:
+        extra_secrets: tuple[str | None, str | None] = (None, None)
         if camera.source_type == "webcam":
             try:
-                address = int(camera.source_uri)
+                address: str | int = int(camera.source_uri)
             except ValueError as exc:
                 raise ValueError(
                     "webcam source_uri must be a device index"
                 ) from exc
 
         elif camera.source_type == "video":
-            address = camera.source_uri
+            # SEC-004: confine to approved media roots at open time (also protects pre-existing rows).
+            try:
+                address = runtime_address("video", camera.source_uri)
+            except SourcePolicyError as exc:
+                raise ValueError(str(exc)) from exc
 
         else:
             address = camera.source_uri
-            password = decrypt_secret(
-                camera.password_encrypted
-            )
+            resolved_user, resolved_pwd = resolve_camera_credentials(db, camera)
+            extra_secrets = (resolved_user, resolved_pwd)
 
-            if camera.username or password:
+            if resolved_user or resolved_pwd:
                 from urllib.parse import (
                     quote,
                     urlsplit,
@@ -184,12 +303,12 @@ class MonitoringService:
                     host += f":{parsed.port}"
 
                 username = quote(
-                    camera.username or "",
+                    resolved_user or "",
                     safe="",
                 )
 
                 encoded_password = quote(
-                    password or "",
+                    resolved_pwd or "",
                     safe="",
                 )
 
@@ -205,7 +324,13 @@ class MonitoringService:
                     )
                 )
 
-        return OpenCVCameraSource(address)
+            # SEC-004: validate (fail closed on unresolved names) and pin the dial address.
+            try:
+                address = runtime_address(camera.source_type, camera.source_uri, address)
+            except SourcePolicyError as exc:
+                raise ValueError(redact_secrets(str(exc), extra_secrets)) from exc
+
+        return OpenCVCameraSource(address), extra_secrets
 
     def _resolve_and_load_detectors(
         self,
@@ -249,7 +374,7 @@ class MonitoringService:
                         ModelConfig.role == "fire_smoke",
                     )
                 )
-                if settings.fire_smoke_enabled
+                if self._runtime_inference_cfg.get("fire_smoke_enabled", settings.fire_smoke_enabled)
                 else None
             )
             general_cfg = {
@@ -257,6 +382,8 @@ class MonitoringService:
                 "name": model.name,
                 "role": "general",
                 "weights_path": model.weights_path,
+
+                "sha256": model.sha256,
                 "confidence": model.confidence,
                 "iou": model.iou,
                 "image_size": model.image_size,
@@ -268,6 +395,8 @@ class MonitoringService:
                     "name": fire_model.name,
                     "role": "fire_smoke",
                     "weights_path": fire_model.weights_path,
+
+                    "sha256": fire_model.sha256,
                     "confidence": (
                         settings.fire_smoke_confidence
                         if settings.fire_smoke_confidence is not None
@@ -324,6 +453,8 @@ class MonitoringService:
                         "name": row.name,
                         "role": "fire_smoke",
                         "weights_path": row.weights_path,
+
+                        "sha256": row.sha256,
                         "confidence": (
                             settings.fire_smoke_confidence
                             if settings.fire_smoke_confidence is not None
@@ -343,6 +474,8 @@ class MonitoringService:
                         "name": row.name,
                         "role": "general",
                         "weights_path": row.weights_path,
+
+                        "sha256": row.sha256,
                         "confidence": row.confidence,
                         "iou": row.iou,
                         "image_size": row.image_size,
@@ -360,6 +493,7 @@ class MonitoringService:
                 confidence_threshold=general_cfg["confidence"],
                 iou_threshold=general_cfg["iou"],
                 image_size=general_cfg["image_size"],
+                expected_sha256=general_cfg.get("sha256"),
             )
             det.load()
             detector = det
@@ -380,6 +514,7 @@ class MonitoringService:
                     confidence_threshold=fire_model_cfg["confidence"],
                     iou_threshold=fire_model_cfg["iou"],
                     image_size=fire_model_cfg["image_size"],
+                    expected_sha256=fire_model_cfg.get("sha256"),
                 )
                 f_det.load()
                 fire_detector = f_det
@@ -404,7 +539,16 @@ class MonitoringService:
 
         gen_enabled = detector is not None
         fs_override: bool | None = (fire_detector is not None) if explicit_selection else None
-        return detector, fire_detector, gen_enabled, fs_override, loaded_info, chosen_ids
+        return (
+            detector,
+            fire_detector,
+            gen_enabled,
+            fs_override,
+            loaded_info,
+            chosen_ids,
+            general_cfg if detector is not None else None,
+            fire_model_cfg if fire_detector is not None else None,
+        )
 
     def configure_models(self, model_ids: list[str]) -> dict:
         """Select or hot-swap active monitoring models (General, Fire/Smoke, or Both simultaneously)."""
@@ -418,7 +562,7 @@ class MonitoringService:
                 return self.status()
 
             with SessionLocal() as db:
-                new_det, new_fire_det, gen_en, fs_ov, loaded_info, chosen_ids = (
+                new_det, new_fire_det, gen_en, fs_ov, loaded_info, chosen_ids, gen_cfg, fire_cfg = (
                     self._resolve_and_load_detectors(db, model_ids=cleaned)
                 )
 
@@ -431,6 +575,8 @@ class MonitoringService:
                 self._fire_smoke_enabled_override = fs_ov
                 self._loaded_models_info = loaded_info
                 self._selected_model_ids = chosen_ids
+                self._general_model_cfg = gen_cfg
+                self._fire_model_cfg = fire_cfg
 
             if old_det is not None:
                 try:
@@ -502,7 +648,26 @@ class MonitoringService:
                     )
                 )
 
-                detector, fire_detector, gen_enabled, fs_override, loaded_info, chosen_ids = (
+                from app.services.system_settings import (
+                    resolve_inference_settings,
+                    resolve_recording_settings,
+                    resolve_vehicle_intelligence_settings,
+                )
+
+                self.apply_runtime_settings(
+                    inference=resolve_inference_settings(db),
+                    recording=resolve_recording_settings(db),
+                )
+                vi_db = resolve_vehicle_intelligence_settings(db)
+                self._vehicle_intelligence_cfg = {
+                    "enabled": vi_db.enabled,
+                    "anpr_enabled": vi_db.anpr_enabled,
+                    "ocr_model": vi_db.ocr_model,
+                    "attributes_enabled": vi_db.attributes_enabled,
+                    "make_model_enabled": resolve_effective_make_model_enabled(vi_db.make_model_enabled),
+                }
+
+                detector, fire_detector, gen_enabled, fs_override, loaded_info, chosen_ids, gen_cfg, fire_cfg = (
                     self._resolve_and_load_detectors(db, model_ids=effective_model_ids)
                 )
 
@@ -513,6 +678,9 @@ class MonitoringService:
                 self._fire_smoke_enabled_override = fs_override
                 self._loaded_models_info = loaded_info
                 self._selected_model_ids = chosen_ids
+                self._general_model_cfg = gen_cfg
+                self._fire_model_cfg = fire_cfg
+                self._session_id = str(uuid4())
             self._rules = [
                 self._rule_dict(rule)
                 for rule in rules
@@ -522,9 +690,16 @@ class MonitoringService:
                 for zone in zones
             ]
 
+            if getattr(self._pool, "_closed", False):
+                self._pool = CameraWorkerPool(
+                    max_workers=self._max_cameras,
+                    thread_name_prefix="vimas-camera",
+                )
+
             try:
                 for camera in cameras:
-                    source = self._source(camera)
+                    with SessionLocal() as cred_db:
+                        source, cam_secrets = self._source(camera, db=cred_db)
                     pipeline_ref: dict = {}
 
                     def on_frame(frame, ref=pipeline_ref):
@@ -559,6 +734,8 @@ class MonitoringService:
                         camera.name,
                         source,
                         worker,
+                        camera_inventory_id=camera.camera_inventory_id,
+                        extra_secrets=cam_secrets,
                     )
 
                     pipeline_ref["pipe"] = pipeline
@@ -623,111 +800,20 @@ class MonitoringService:
         detection: dict,
     ) -> tuple[tuple[int, int, int], tuple[int, int, int], str]:
         """Return (box_bgr, text_bgr, display_label) for a detection."""
-        class_name = str(detection.get("class_name", "Object"))
-        if detection.get("source_model") == "fire_smoke":
-            normalized = class_name.strip().lower()
-            if normalized == "fire":
-                return (30, 69, 255), (255, 255, 255), "FIRE"
-            if normalized == "smoke":
-                return (35, 165, 245), (15, 25, 20), "SMOKE"
-            return (30, 69, 255), (255, 255, 255), class_name.upper()
-        return (70, 220, 135), (15, 25, 20), class_name
+        from app.services.ai.overlay import resolve_detection_style
+
+        style = resolve_detection_style(
+            str(detection.get("class_name", "Object")),
+            str(detection.get("source_model") or "") or None,
+        )
+        return style.accent_bgr, style.text_bgr, style.display_label
 
     @classmethod
-    def _draw_detections(cls, frame, detections: list[dict]):
-        """Draw actual normalized model detections onto a frame."""
+    def _draw_detections(cls, frame, detections: list[dict], *, mask_plates: bool = False):
+        """Draw professional VIMAS tactical bounding boxes and glass pills onto a frame."""
+        from app.services.ai.overlay import draw_professional_detections
 
-        import cv2
-
-        annotated = frame.copy()
-        height, width = annotated.shape[:2]
-
-        for detection in detections:
-            box = detection["bbox"]
-
-            x1 = int(box["x1"] * width)
-            y1 = int(box["y1"] * height)
-            x2 = int(box["x2"] * width)
-            y2 = int(box["y2"] * height)
-
-            x1 = max(0, min(width - 1, x1))
-            y1 = max(0, min(height - 1, y1))
-            x2 = max(0, min(width - 1, x2))
-            y2 = max(0, min(height - 1, y2))
-
-            if x2 <= x1 or y2 <= y1:
-                continue
-
-            confidence = float(
-                detection.get("confidence", 0.0)
-            )
-
-            tracking_id = detection.get(
-                "tracking_id",
-                detection.get("track_id"),
-            )
-
-            color, text_color, display_name = cls._detection_style(detection)
-
-            label = (
-                f"{display_name} {confidence * 100:.1f}%"
-            )
-
-            if tracking_id is not None:
-                label += f" #{tracking_id}"
-
-            cv2.rectangle(
-                annotated,
-                (x1, y1),
-                (x2, y2),
-                color,
-                2,
-            )
-
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            font_scale = 0.48
-            thickness = 1
-
-            (text_width, text_height), baseline = (
-                cv2.getTextSize(
-                    label,
-                    font,
-                    font_scale,
-                    thickness,
-                )
-            )
-
-            label_top = max(
-                0,
-                y1 - text_height - baseline - 8,
-            )
-
-            cv2.rectangle(
-                annotated,
-                (x1, label_top),
-                (
-                    min(width - 1, x1 + text_width + 10),
-                    min(
-                        height - 1,
-                        label_top + text_height + baseline + 8,
-                    ),
-                ),
-                color,
-                -1,
-            )
-
-            cv2.putText(
-                annotated,
-                label,
-                (x1 + 5, label_top + text_height + 2),
-                font,
-                font_scale,
-                text_color,
-                thickness,
-                cv2.LINE_AA,
-            )
-
-        return annotated
+        return draw_professional_detections(frame, detections, mask_plates=mask_plates)
 
     def _publish_detection_update(
         self,
@@ -739,11 +825,6 @@ class MonitoringService:
     ) -> None:
         """Send structured detection metadata to connected clients."""
 
-        callback = self._event_callback
-
-        if callback is None:
-            return
-
         message = {
             "type": "detection.update",
             "camera_id": pipeline.camera_id,
@@ -753,6 +834,12 @@ class MonitoringService:
             "frame_height": height,
             "timestamp": timestamp.isoformat(),
         }
+        pipeline.recent_detection_frames.append(message)
+
+        callback = self._event_callback
+
+        if callback is None:
+            return
 
         try:
             callback(message)
@@ -814,16 +901,113 @@ class MonitoringService:
                 pipeline.camera_id,
             )
 
+    def _publish_raw_preview(
+        self,
+        pipeline: CameraPipeline,
+        raw_frame,
+    ) -> None:
+        """Encode untouched raw camera frames ONLY while a browser is viewing Original/Dual live mode."""
+        with pipeline.stream_condition:
+            if pipeline.raw_stream_subscribers <= 0:
+                return
+
+        try:
+            import cv2
+
+            success, encoded = cv2.imencode(
+                ".jpg",
+                raw_frame,
+                [cv2.IMWRITE_JPEG_QUALITY, 78],
+            )
+            if not success:
+                return
+
+            jpeg = encoded.tobytes()
+            with pipeline.stream_condition:
+                if pipeline.stop.is_set() or pipeline.raw_stream_subscribers <= 0:
+                    return
+                pipeline.latest_raw_jpeg = jpeg
+                pipeline.raw_frame_sequence += 1
+                pipeline.stream_condition.notify_all()
+        except Exception:
+            logger.exception(
+                "Could not encode raw live frame for camera %s",
+                pipeline.camera_id,
+            )
+
+    def _publish_masked_preview(
+        self,
+        pipeline: CameraPipeline,
+        masked_frame,
+    ) -> None:
+        """Encode plate-blurred & text-masked frames ONLY while viewer subscribers exist (PRV-001)."""
+        with pipeline.stream_condition:
+            if pipeline.masked_stream_subscribers <= 0:
+                return
+
+        try:
+            import cv2
+
+            success, encoded = cv2.imencode(
+                ".jpg",
+                masked_frame,
+                [cv2.IMWRITE_JPEG_QUALITY, 78],
+            )
+            if not success:
+                return
+
+            jpeg = encoded.tobytes()
+            with pipeline.stream_condition:
+                if pipeline.stop.is_set() or pipeline.masked_stream_subscribers <= 0:
+                    return
+                pipeline.latest_masked_jpeg = jpeg
+                pipeline.masked_frame_sequence += 1
+                pipeline.stream_condition.notify_all()
+        except Exception:
+            logger.exception(
+                "Could not encode masked live frame for camera %s",
+                pipeline.camera_id,
+            )
+
+    def get_recent_camera_frames(self, camera_id: str) -> tuple[str, list[dict]]:
+        """Return camera name and recent live detection payloads from an active pipeline."""
+        with self._lock:
+            pipeline = self._pipelines.get(str(camera_id))
+        if pipeline is None:
+            return ("", [])
+        return (pipeline.camera_name, list(pipeline.recent_detection_frames))
+
+    def disconnect_user_streams(self, user_id: str, *, reason: str = "revoked") -> int:
+        from app.services.live_revocation import live_connection_registry
+
+        return live_connection_registry.disconnect_user_streams(user_id, reason=reason)
+
+    def disconnect_session_streams(self, session_id: str, *, reason: str = "logout") -> int:
+        from app.services.live_revocation import live_connection_registry
+
+        return live_connection_registry.disconnect_session_streams(session_id, reason=reason)
+
     def mjpeg_stream(
         self,
         camera_id: str,
+        *,
+        raw: bool = False,
+        mask_plates: bool = False,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        token_version: int | None = None,
+        session_factory=None,
     ) -> Iterator[bytes]:
         """
-        Yield multipart JPEG frames for one active camera.
+        Yield multipart JPEG frames for one active camera (AI-annotated, plate-masked, or raw).
 
-        This generator subscribes to the existing inference pipeline.
-        It never opens a second camera capture.
+        When ``mask_plates=True`` (for users lacking ``vehicles.read_full``), ALWAYS serves the
+        plate-blurred & label-masked stream even if ``raw=True`` was requested (VIMAS-AUD-PRV-001).
+        Enforces immediate cancellation on user/session revocation plus periodic DB heartbeat
+        revalidation (VIMAS-AUD-SEC-011).
         """
+        from app.services.auth_sessions import is_live_principal_active
+        from app.services.live_revocation import live_connection_registry
 
         with self._lock:
             pipeline = self._pipelines.get(str(camera_id))
@@ -831,27 +1015,71 @@ class MonitoringService:
         if pipeline is None or pipeline.stop.is_set():
             return
 
+        stream_handle = live_connection_registry.register_stream(
+            user_id=user_id,
+            session_id=session_id,
+            wake_condition=pipeline.stream_condition,
+        )
+
+        effective_raw = bool(raw) and not bool(mask_plates)
         with pipeline.stream_condition:
-            pipeline.stream_subscribers += 1
+            if mask_plates:
+                pipeline.masked_stream_subscribers += 1
+            elif effective_raw:
+                pipeline.raw_stream_subscribers += 1
+            else:
+                pipeline.stream_subscribers += 1
 
         last_sequence = 0
+        last_check = monotonic()
 
         try:
-            while not pipeline.stop.is_set():
+            while not pipeline.stop.is_set() and not stream_handle.is_cancelled:
+                heartbeat = max(0.05, float(settings.live_session_heartbeat_seconds))
+                wait_slice = min(10.0, heartbeat)
                 with pipeline.stream_condition:
                     pipeline.stream_condition.wait_for(
                         lambda: (
-                            pipeline.frame_sequence > last_sequence
+                            (
+                                pipeline.masked_frame_sequence > last_sequence
+                                if mask_plates
+                                else (
+                                    pipeline.raw_frame_sequence > last_sequence
+                                    if effective_raw
+                                    else pipeline.frame_sequence > last_sequence
+                                )
+                            )
                             or pipeline.stop.is_set()
+                            or stream_handle.is_cancelled
                         ),
-                        timeout=10.0,
+                        timeout=wait_slice,
                     )
 
-                    sequence = pipeline.frame_sequence
-                    jpeg = pipeline.latest_jpeg
+                    if mask_plates:
+                        sequence = pipeline.masked_frame_sequence
+                        jpeg = pipeline.latest_masked_jpeg
+                    elif effective_raw:
+                        sequence = pipeline.raw_frame_sequence
+                        jpeg = pipeline.latest_raw_jpeg
+                    else:
+                        sequence = pipeline.frame_sequence
+                        jpeg = pipeline.latest_jpeg
 
-                if pipeline.stop.is_set():
+                if pipeline.stop.is_set() or stream_handle.is_cancelled:
                     break
+
+                if user_id and token_version is not None and session_factory is not None:
+                    now_m = monotonic()
+                    if (now_m - last_check) >= heartbeat:
+                        last_check = now_m
+                        with session_factory() as check_db:
+                            if not is_live_principal_active(
+                                check_db,
+                                user_id=user_id,
+                                session_id=session_id,
+                                token_version=token_version,
+                            ):
+                                break
 
                 if jpeg is None or sequence <= last_sequence:
                     continue
@@ -870,11 +1098,23 @@ class MonitoringService:
                 )
 
         finally:
+            live_connection_registry.unregister_stream(stream_handle)
             with pipeline.stream_condition:
-                pipeline.stream_subscribers = max(
-                    0,
-                    pipeline.stream_subscribers - 1,
-                )
+                if mask_plates:
+                    pipeline.masked_stream_subscribers = max(
+                        0,
+                        pipeline.masked_stream_subscribers - 1,
+                    )
+                elif effective_raw:
+                    pipeline.raw_stream_subscribers = max(
+                        0,
+                        pipeline.raw_stream_subscribers - 1,
+                    )
+                else:
+                    pipeline.stream_subscribers = max(
+                        0,
+                        pipeline.stream_subscribers - 1,
+                    )
 
                 pipeline.stream_condition.notify_all()
 
@@ -943,12 +1183,24 @@ class MonitoringService:
         elif general_expected:
             general_error = "YOLO model was unloaded"
 
-        fs_allowed = settings.fire_smoke_enabled if fs_override is None else fs_override
+        fs_allowed = (
+            bool(self._runtime_inference_cfg.get("fire_smoke_enabled", settings.fire_smoke_enabled))
+            if fs_override is None
+            else fs_override
+        )
         # In Fire & Smoke-only mode (no general detector), run at frame_interval so every tick executes
+        eff_frame_interval = max(
+            0.1,
+            float(self._runtime_inference_cfg.get("frame_interval", settings.frame_interval)),
+        )
+        eff_fire_interval = max(
+            0.2,
+            float(self._runtime_inference_cfg.get("fire_smoke_interval", settings.fire_smoke_interval)),
+        )
         fire_interval = (
-            max(0.1, settings.frame_interval)
+            eff_frame_interval
             if (detector is None and fire_detector is not None)
-            else max(0.1, settings.fire_smoke_interval)
+            else eff_fire_interval
         )
         if (
             fs_allowed
@@ -999,11 +1251,23 @@ class MonitoringService:
 
         general_tracker = CentroidTracker(id_prefix="t")
         fire_tracker = CentroidTracker(id_prefix="fs")
-        interval = max(0.1, settings.frame_interval)
+        from app.services.vehicles.consensus import TrackVehicleConsensusAccumulator
+        from app.services.vehicles.pipeline import enrich_frame_vehicles
+        from app.services.vehicles.service import persist_track_vehicle_sighting
+
+        vehicle_acc = TrackVehicleConsensusAccumulator()
+        last_vehicle_flush = monotonic()
+        interval = max(
+            0.1,
+            float(self._runtime_inference_cfg.get("frame_interval", settings.frame_interval)),
+        )
 
         pre_count = max(
             1,
-            math.ceil(settings.pre_event_seconds / interval),
+            math.ceil(
+                int(self._runtime_recording_cfg.get("pre_event_seconds", settings.pre_event_seconds))
+                / interval
+            ),
         )
 
         frame_buffer = deque(maxlen=pre_count)
@@ -1011,6 +1275,7 @@ class MonitoringService:
         pending = []
         pending_event_ids: list[str] = []
         pending_deadline = 0.0
+        infer_sequence = 0
 
         while not pipeline.stop.is_set():
             try:
@@ -1021,9 +1286,9 @@ class MonitoringService:
             except Empty:
                 if not pipeline.worker.is_running:
                     pipeline.status = "offline"
-                    pipeline.last_error = str(
-                        pipeline.worker.last_error
-                        or "Capture worker stopped"
+                    pipeline.last_error = redact_secrets(
+                        str(pipeline.worker.last_error or "Capture worker stopped"),
+                        pipeline.extra_secrets,
                     )
 
                     self._update_camera_status(
@@ -1093,8 +1358,75 @@ class MonitoringService:
                     last_db_update = now
 
                 frame_buffer.append(frame.copy())
+                infer_sequence += 1
 
                 timestamp = datetime.now(timezone.utc)
+
+                # F11: Run Vehicle Intelligence & ANPR on every sampled live frame with detected vehicles
+                with self._lock:
+                    vi_cfg_live = dict(self._vehicle_intelligence_cfg)
+                if vi_cfg_live.get("enabled") and normalized:
+                    try:
+                        enrich_frame_vehicles(
+                            frame,
+                            normalized,
+                            accumulator=vehicle_acc,
+                            frame_index=infer_sequence,
+                            frame_pts_seconds=None,
+                            observed_at=timestamp,
+                            config=vi_cfg_live,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Live Vehicle Intelligence enrichment failed for camera %s",
+                            pipeline.camera_id,
+                        )
+
+                # Flush aged vehicle tracks cleanly to VehicleSighting + watchlist F02 events
+                if vi_cfg_live.get("enabled") and (now - last_vehicle_flush >= 5.0):
+                    last_vehicle_flush = now
+                    stale_tracks = vehicle_acc.pop_stale_tracks(now=timestamp, idle_seconds=10.0)
+                    if stale_tracks:
+                        try:
+                            with SessionLocal() as db:
+                                cam_row = db.get(Camera, pipeline.camera_id)
+                                sess_tag = self._session_id or "live"
+                                for cons in stale_tracks:
+                                    sighting = persist_track_vehicle_sighting(
+                                        db,
+                                        cons,
+                                        source_scope_key=f"live:{pipeline.camera_id}:{sess_tag}:{cons.local_track_key}:{int(cons.first_seen_at.timestamp())}",
+                                        site_id=cam_row.site_id if cam_row else None,
+                                        area_id=cam_row.area_id if cam_row else None,
+                                        site_zone_id=cam_row.site_zone_id if cam_row else None,
+                                        camera_inventory_id=pipeline.camera_inventory_id,
+                                        camera_id=pipeline.camera_id,
+                                        camera_name=pipeline.camera_name,
+                                        timestamp_quality="WALL_CLOCK_LIVE",
+                                        commit=False,
+                                    )
+                                    if sighting.watchlist_entry_id and self._event_callback:
+                                        try:
+                                            self._event_callback(
+                                                {
+                                                    "type": "vehicle.watchlist_match",
+                                                    "sighting_id": sighting.id,
+                                                    "event_id": sighting.event_id,
+                                                    "camera_id": pipeline.camera_id,
+                                                    "camera_name": pipeline.camera_name,
+                                                    "watchlist_category": sighting.watchlist_category,
+                                                    "watchlist_label": sighting.watchlist_label,
+                                                    "occurred_at": timestamp.isoformat(),
+                                                }
+                                            )
+                                        except Exception:
+                                            logger.exception("Could not broadcast watchlist event")
+                                db.commit()
+                        except Exception:
+                            logger.exception(
+                                "Could not flush live vehicle sightings for camera %s",
+                                pipeline.camera_id,
+                            )
 
                 # Publish actual inference results, including empty detection
                 # lists. An empty list means YOLO processed the frame and
@@ -1111,6 +1443,15 @@ class MonitoringService:
                     preview_requested = (
                         pipeline.stream_subscribers > 0
                     )
+                    raw_preview_requested = (
+                        pipeline.raw_stream_subscribers > 0
+                    )
+                    masked_preview_requested = (
+                        pipeline.masked_stream_subscribers > 0
+                    )
+
+                if raw_preview_requested:
+                    self._publish_raw_preview(pipeline, frame)
 
                 annotated = None
 
@@ -1118,6 +1459,7 @@ class MonitoringService:
                     annotated = self._draw_detections(
                         frame,
                         normalized,
+                        mask_plates=False,
                     )
 
                 elif preview_requested:
@@ -1131,6 +1473,15 @@ class MonitoringService:
                         annotated,
                     )
 
+                # PRV-001: Publish plate-blurred & text-masked stream for viewers lacking vehicles.read_full
+                if masked_preview_requested:
+                    masked_frame = (
+                        self._draw_detections(frame, normalized, mask_plates=True)
+                        if normalized
+                        else frame.copy()
+                    )
+                    self._publish_masked_preview(pipeline, masked_frame)
+
                 triggers = self._engine.evaluate(
                     pipeline.camera_id,
                     normalized,
@@ -1142,7 +1493,42 @@ class MonitoringService:
                     ],
                 )
 
-                if triggers:
+                f05_derived_events = []
+                if pipeline.camera_inventory_id:
+                    try:
+                        from app.services.analytics.service import (
+                            live_spatial_analytics,
+                        )
+
+                        with self._model_swap_lock:
+                            f05_sess_id = self._session_id or "default"
+                            f05_model_id = (
+                                self._general_model_cfg.get("id")
+                                if self._general_model_cfg
+                                else (
+                                    self._fire_model_cfg.get("id")
+                                    if self._fire_model_cfg
+                                    else None
+                                )
+                            )
+                        f05_derived_events = live_spatial_analytics.process_live_frame(
+                            None,
+                            camera_inventory_id=pipeline.camera_inventory_id,
+                            session_id=f05_sess_id,
+                            observed_at=timestamp,
+                            frame_sequence=infer_sequence,
+                            normalized_detections=normalized,
+                            model_id=f05_model_id,
+                            session_factory=SessionLocal,
+                            monotonic_s=now,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "F05 spatial analytics evaluation failed for camera %s",
+                            pipeline.camera_id,
+                        )
+
+                if triggers or f05_derived_events:
                     import cv2
 
                     if annotated is None:
@@ -1171,56 +1557,82 @@ class MonitoringService:
                     )
 
                     created_ids: list[str] = []
-                    for trigger in triggers:
-                        matched_det = next(
-                            (
-                                d
-                                for d in normalized
-                                if (
-                                    trigger.tracking_id is not None
-                                    and d.get("tracking_id") == trigger.tracking_id
+                    with self._model_swap_lock:
+                        gen_cfg_snap = dict(self._general_model_cfg) if self._general_model_cfg else None
+                        fire_cfg_snap = dict(self._fire_model_cfg) if self._fire_model_cfg else None
+                        sess_id = self._session_id or "default"
+
+                    with SessionLocal() as db:
+                        cam_row = db.get(Camera, pipeline.camera_id)
+                        created_incidents: list[Incident] = []
+                        if triggers:
+                            if cam_row is not None:
+                                created_incidents.extend(
+                                    ingest_live_monitoring_trigger_observations(
+                                        db,
+                                        camera=cam_row,
+                                        session_id=sess_id,
+                                        frame_sequence=infer_sequence,
+                                        frame_width=width,
+                                        frame_height=height,
+                                        observed_at=timestamp,
+                                        normalized_detections=normalized,
+                                        general_model_cfg=gen_cfg_snap,
+                                        fire_model_cfg=fire_cfg_snap,
+                                        triggers=triggers,
+                                        snapshot_file=snapshot,
+                                    )
                                 )
-                                or str(d.get("class_name", "")).lower()
-                                == trigger.object_class.lower()
-                            ),
-                            None,
-                        )
-                        source_model = (
-                            matched_det.get("source_model", "general")
-                            if matched_det
-                            else "general"
-                        )
-                        active_model_path = (
-                            fire_detector.model_path
-                            if source_model == "fire_smoke" and fire_detector is not None
-                            else detector.model_path
-                            if detector is not None
-                            else None
-                        )
+                            else:
+                                for trigger in triggers:
+                                    incident = Incident(
+                                        camera_id=pipeline.camera_id,
+                                        rule_id=trigger.rule_id,
+                                        object_class=trigger.object_class,
+                                        confidence=trigger.confidence,
+                                        severity=trigger.severity,
+                                        title=trigger.rule_name,
+                                        explanation=trigger.explanation,
+                                        snapshot_path=str(snapshot),
+                                        metadata_json={
+                                            "tracking_id": trigger.tracking_id,
+                                            "detections": normalized,
+                                        },
+                                    )
+                                    db.add(incident)
+                                    created_incidents.append(incident)
 
-                        with SessionLocal() as db:
-                            incident = Incident(
-                                camera_id=pipeline.camera_id,
-                                rule_id=trigger.rule_id,
-                                object_class=trigger.object_class,
-                                confidence=trigger.confidence,
-                                severity=trigger.severity,
-                                title=trigger.rule_name,
-                                explanation=trigger.explanation,
-                                snapshot_path=str(snapshot),
-                                metadata_json={
-                                    "tracking_id": trigger.tracking_id,
-                                    "source_model": source_model,
-                                    "model_path": active_model_path,
-                                    "detections": normalized,
-                                },
-                            )
+                        if f05_derived_events:
+                            try:
+                                from app.services.analytics.service import (
+                                    persist_live_analytics_events,
+                                )
 
-                            db.add(incident)
-                            db.commit()
+                                f05_persisted = persist_live_analytics_events(
+                                    db,
+                                    camera=cam_row,
+                                    session_id=sess_id,
+                                    frame_sequence=infer_sequence,
+                                    frame_width=width,
+                                    frame_height=height,
+                                    observed_at=timestamp,
+                                    normalized_detections=normalized,
+                                    general_model_cfg=gen_cfg_snap,
+                                    fire_model_cfg=fire_cfg_snap,
+                                    derived_events=f05_derived_events,
+                                    snapshot_file=snapshot,
+                                )
+                                created_incidents.extend(f05_persisted)
+                            except Exception:
+                                logger.exception(
+                                    "Could not persist F05 spatial analytics events for camera %s",
+                                    pipeline.camera_id,
+                                )
+
+                        db.commit()
+                        for incident in created_incidents:
                             db.refresh(incident)
                             created_ids.append(incident.id)
-
                             if self._event_callback:
                                 try:
                                     self._event_callback(
@@ -1230,22 +1642,22 @@ class MonitoringService:
                                             "camera_id": pipeline.camera_id,
                                             "title": incident.title,
                                             "severity": incident.severity,
-                                            "occurred_at": (
-                                                incident.occurred_at.isoformat()
-                                            ),
+                                            "occurred_at": incident.occurred_at.isoformat(),
                                         }
                                     )
-
                                 except Exception:
-                                    logger.exception(
-                                        "Could not broadcast monitoring event"
-                                    )
+                                    logger.exception("Could not broadcast monitoring event")
 
                     if not pending:
                         pending = list(frame_buffer)
                     pending_event_ids.extend(created_ids)
                     pending_deadline = (
-                        now + settings.post_event_seconds
+                        now
+                        + int(
+                            self._runtime_recording_cfg.get(
+                                "post_event_seconds", settings.post_event_seconds
+                            )
+                        )
                     )
 
                 if pending:
@@ -1266,8 +1678,9 @@ class MonitoringService:
 
             except Exception as exc:
                 pipeline.status = "error"
-                pipeline.last_error = (
-                    f"Inference failed: {exc}"
+                pipeline.last_error = redact_secrets(
+                    f"Inference failed: {exc}",
+                    pipeline.extra_secrets,
                 )
 
                 logger.exception(
@@ -1324,7 +1737,15 @@ class MonitoringService:
                 cv2.VideoWriter_fourcc(*"mp4v"),
                 max(
                     1.0,
-                    1 / max(0.1, settings.frame_interval),
+                    1
+                    / max(
+                        0.1,
+                        float(
+                            self._runtime_inference_cfg.get(
+                                "frame_interval", settings.frame_interval
+                            )
+                        ),
+                    ),
                 ),
                 (width, height),
             )
@@ -1350,6 +1771,19 @@ class MonitoringService:
                     )
                     for item in incidents:
                         item.clip_path = str(path)
+                        if path.is_file():
+                            register_evidence_asset(
+                                db,
+                                asset_type=EvidenceType.EVENT_CLIP.value,
+                                file_path=path,
+                                display_name=path.name,
+                                mime_type="video/mp4",
+                                is_original=False,
+                                source_id=item.source_id,
+                                event_id=item.id,
+                                provenance="monitoring_service",
+                                idempotency_key=f"evidence:event:{item.id}:clip",
+                            )
                     if incidents:
                         db.commit()
                 else:
@@ -1366,6 +1800,19 @@ class MonitoringService:
 
                     if latest:
                         latest.clip_path = str(path)
+                        if path.is_file():
+                            register_evidence_asset(
+                                db,
+                                asset_type=EvidenceType.EVENT_CLIP.value,
+                                file_path=path,
+                                display_name=path.name,
+                                mime_type="video/mp4",
+                                is_original=False,
+                                source_id=latest.source_id,
+                                event_id=latest.id,
+                                provenance="monitoring_service",
+                                idempotency_key=f"evidence:event:{latest.id}:clip",
+                            )
                         db.commit()
 
         except Exception:
@@ -1389,7 +1836,9 @@ class MonitoringService:
 
                 if camera:
                     camera.status = status
-                    camera.last_error = error
+                    camera.last_error = (
+                        redact_secrets(error, pipeline.extra_secrets) if error else None
+                    )
 
                     if status == "online":
                         camera.last_connected_at = (
@@ -1431,6 +1880,9 @@ class MonitoringService:
             self._running = False
             self._loaded_models_info = []
             self._selected_model_ids = []
+            self._general_model_cfg = None
+            self._fire_model_cfg = None
+            self._session_id = ""
             self._general_enabled = True
             self._fire_smoke_enabled_override = None
 
@@ -1442,9 +1894,17 @@ class MonitoringService:
                 self._fire_detector.unload()
                 self._fire_detector = None
 
+            try:
+                from app.services.analytics.service import live_spatial_analytics
+
+                live_spatial_analytics.clear_all()
+            except Exception:
+                logger.exception("Could not clear F05 live spatial analytics state")
+
             return self.status()
 
     def shutdown(self) -> None:
+        self.set_event_callback(None)
         self.stop()
 
         self._pool.shutdown(

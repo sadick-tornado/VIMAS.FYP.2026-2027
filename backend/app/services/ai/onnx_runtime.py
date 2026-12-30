@@ -31,6 +31,8 @@ from .base import (
     ModelLoadError,
     ModelNotLoadedError,
 )
+from .guard import guard_model_file
+from .offline_env import build_offline_worker_env
 from .onnx_worker import (
     create_ort_cpu_session,
     inspect_onnx_artifact,
@@ -120,6 +122,7 @@ def inspect_onnx_weights(
             text=True,
             timeout=30,
             check=False,
+            env=build_offline_worker_env(allow_downloads=settings.allow_runtime_model_downloads),
         )
     except Exception as exc:
         raise ModelLoadError(f"Failed launching ONNX inspection worker: {exc}") from exc
@@ -167,8 +170,10 @@ class ONNXDetectionSession:
         iou_threshold: float = 0.60,
         intra_op_threads: int | None = None,
         inter_op_threads: int | None = None,
+        expected_sha256: str | None = None,
     ) -> None:
         self.model_path = str(model_path) if model_path is not None else None
+        self.expected_sha256 = expected_sha256
         self.role = role
         self.confidence_threshold = float(confidence_threshold)
         self.iou_threshold = float(iou_threshold)
@@ -220,6 +225,9 @@ class ONNXDetectionSession:
         if not path.is_file():
             raise ModelLoadError(f"ONNX weights file does not exist: {path}")
 
+        # SEC-005: verify pinned SHA-256 BEFORE ONNX Runtime parses the model or spawns a worker.
+        guard_model_file(path, self.expected_sha256)
+
         with self._lock:
             self.unload()
 
@@ -261,6 +269,8 @@ class ONNXDetectionSession:
                 "--role",
                 self.role,
             ]
+            if self.expected_sha256:
+                cmd.extend(["--expected-sha256", str(self.expected_sha256)])
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -268,6 +278,9 @@ class ONNXDetectionSession:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     bufsize=0,
+                    env=build_offline_worker_env(
+                        allow_downloads=settings.allow_runtime_model_downloads
+                    ),
                 )
             except Exception as exc:
                 raise ModelLoadError(f"Failed starting ONNX worker process: {exc}") from exc

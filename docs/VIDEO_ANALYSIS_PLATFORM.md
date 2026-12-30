@@ -1,17 +1,39 @@
 # VIMAS Multi-Model Video Analysis Platform
 
-Comprehensive operational and architectural reference for the upgraded VIMAS Video Analysis platform:
-- Verified **Fire/Smoke YOLO26n FP32 ONNX** integration (`role="fire_smoke"`) alongside **General YOLO26n** (`role="general"`)
-- Isolated persistent CPU worker architecture for both `.onnx` (`ONNX_PYTHON_EXECUTABLE`) and `.pt` (`YOLO_PYTHON_EXECUTABLE`) models
-- Multi-video batch upload with per-file FFprobe/OpenCV validation
-- Controlled local Phase 5F 87-video dataset import (`raw/` preview + `normalized/mjpeg_rawvideo/` inference for the 6 normalized clips)
-- Persistent single-worker FIFO queue and batch tracking (`video_analysis_batches` + `video_analysis_jobs`)
-- Synchronized Dual Original / AI Analyzed Video Preview with true PTS timestamps, original-dimension assessment (`Fit` uncropped, `1:1 Actual`, `25%–300%` non-cropping zoom + drag/scroll pan), and `MultiObjectVideoTracker` spatial-temporal tracking
-- Strictly separated `MODEL_PROPOSED` temporal events and `HUMAN_VERIFIED` human review annotations + Phase 5F JSON export
+Complete operational and architectural guide to the VIMAS offline video analysis workspace, covering multi-model CPU inference, persistent batch queueing, synchronized Dual Preview, the **Contextual Video Information Overlay**, the **Seamless Multi-Video Analysis Wall**, **Opening-Frame Thumbnail Identification**, and **Drag-and-Drop Cube Assignment**.
 
 ---
 
-## 1. Installed Models & Registry Configuration
+## 1. End-to-End Video Analysis & Playback Pipeline
+
+```mermaid
+flowchart LR
+  IN["Uploaded Videos / Batch Drop / Phase 5F 87-Clip Dataset"] --> VAL["FFprobe & OpenCV Validation (True PTS Extraction)"]
+  VAL --> Q[("PostgreSQL Persistent FIFO Queue (video_analysis_jobs)")]
+  Q --> ENG["VideoAnalysisEngine (1 Active Job · CPU-Safe)"]
+
+  subgraph Models["Simultaneous Isolated CPU Workers (Python 3.12)"]
+    GEN["YOLO26n (80 COCO Classes)"]
+    FS["Fire/Smoke YOLO26n ONNX (FP32 640x640)"]
+    ANPR["Vehicle Intelligence & ANPR (F11)"]
+  end
+
+  ENG --> GEN
+  ENG --> FS
+  ENG --> ANPR
+
+  ENG --> TRK["MultiObjectVideoTracker (Smooth Inter-Sample Visual Tracking)"]
+  TRK --> OUT["H.264 Annotated MP4 + results.json + F02/F11 DB Records"]
+  IN --> THUMB["Isolated FFmpeg Opening-Frame Thumbnail Cache (JPEG <= 480px)"]
+
+  OUT --> DUAL["Dual Synchronized Uncropped Preview + Contextual Video Overlay"]
+  OUT --> WALL["Seamless Multi-Video Analysis Wall (Drag-Drop · Full-Screen F · Spotlight)"]
+  THUMB --> WALL
+```
+
+---
+
+## 2. Installed Models & Simultaneous Multi-Model Execution
 
 | Property | General Model (Preserved) | Fire/Smoke Model (Integrated) |
 | :--- | :--- | :--- |
@@ -21,80 +43,103 @@ Comprehensive operational and architectural reference for the upgraded VIMAS Vid
 | **Weights Path** | `models/weights/yolo26n.pt` | `models/weights/fire_smoke_yolo26n_fp32_640.onnx` |
 | **SHA-256** | `9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef` | `b9c6421f5666ce9f1664dc1d304f47d3be859552df87332226b99baa9deeffa9` |
 | **Input / Precision** | `1x3x640x640` · `FP32` | Static `1x3x640x640` · `FP32` |
-| **Classes** | 80 COCO classes | `{0: "fire", 1: "smoke"}` |
-| **Live Monitoring Active** | `True` (unchanged) | Selectable individually or together via **Select All Models** in Live Monitor & Video Analysis |
+| **Classes** | 80 COCO classes (`person`, `car`, `truck`, ...) | `{0: "fire", 1: "smoke"}` |
+| **Execution Mode** | Selectable alone or simultaneously (**Select All Models**) | Selectable alone or simultaneously (**Select All Models**) |
+
+### Simultaneous Multi-Model Behavior
+- Operators can run **General Only**, **Fire & Smoke Only**, or **Select All Models** simultaneously in both **Video Analysis** (`/api/analysis/batch`, `/api/analysis`, `/api/analysis/dataset/import`, `/api/analysis/{id}/reanalyze`) and **Live Monitoring** (`/api/monitoring/start`, `/api/monitoring/models`).
+- `CachedModelSessionManager` keeps warm isolated **Python 3.12** worker subprocesses alive for both `.pt` (`YOLO_PYTHON_EXECUTABLE`) and `.onnx` (`ONNX_PYTHON_EXECUTABLE`) models so weights never reload between frames or queued clips.
+- Conservative CPU defaults tuned from Phase 5E benchmarks on the Intel Core i5-6300U (2 cores / 4 threads): `ANALYSIS_WORKER_CONCURRENCY=1`, `ONNX_INTRA_OP_THREADS=2`, `ONNX_INTER_OP_THREADS=1`, `ANALYSIS_DEFAULT_SAMPLING_FPS=2.0`.
 
 ---
 
-## 1B. Simultaneous Multi-Model Execution (Real-Time Monitoring & Video Analysis)
+## 3. True PTS Timestamps, Smooth Tracking & Dual Uncropped Preview
 
-Because **General YOLO (`YOLO26 nano`)** detects people, vehicles, and 80 COCO objects while **Fire/Smoke YOLO26n ONNX** detects `fire` and `smoke`, VIMAS supports running **individual models OR all models simultaneously**:
-
-- **Live Monitor (`/api/monitoring/start` & `/api/monitoring/models`)**:
-  - Operators can pick **`Select All Models (People/Objects + Fire & Smoke)`**, **`General Only`**, **`Fire & Smoke Only`**, or toggle individual model cards—both before starting monitoring and live via hot-swapping without dropping camera streams.
-  - Between 2.0s Fire & Smoke intervals, active hazard tracks are held smoothly alongside 1.0s General YOLO frames so hazard overlays never blink off.
-- **Video Analysis (`/api/analysis/batch`, `/api/analysis`, `/api/analysis/dataset/import`, `/api/analysis/{id}/reanalyze`)**:
-  - Defaults to **`Select All Models`** (`model_ids` multi-select), snapshotting all selected models per job (`multi_model: true`, `selected_models: [...]`).
-  - `CachedModelSessionManager` keeps warm persistent worker sessions for both `.pt` and `.onnx` models simultaneously so every sampled frame runs both detectors without reloading weights, merging all detections into `MultiObjectVideoTracker` with distinct colors (`person`/objects in emerald green, `smoke` in amber, `fire` in vivid red).
-
----
-
-## 2. Inference Runtime Architecture
-
-- **Main FastAPI Backend Environment (`.venv`)**: Runs on Fedora system Python `3.15.2` (FastAPI, SQLAlchemy, Alembic, Psycopg, OpenCV, NumPy, psutil). Because prebuilt `onnxruntime` and `torch`/`ultralytics` wheels are not published for Python `3.15`, `.venv` is kept clean and unmodified.
-- **Persistent ONNX Runtime Worker (`app/services/ai/onnx_worker.py` + `onnx_runtime.py`)**:
-  - When `onnxruntime` is directly importable in `sys.executable`, `ONNXDetectionSession` runs in-process.
-  - When running under `.venv` (`Python 3.15.2`), `ONNXDetectionSession` spawns **one persistent worker subprocess per model session** using `ONNX_PYTHON_EXECUTABLE` (default `/home/sadickgalole/.venvs/vimas-phase5e-bench/bin/python`, `Python 3.12.16`, `onnxruntime 1.32.0`, `CPUExecutionProvider`).
-  - Raw `uint8` BGR frames are streamed over an OS pipe (`stdin` -> JSON detections on `stdout`), preserving exact pixel parity with Phase 5D/5E (`preprocess_frame_letterbox_640` with `rect=False`, static `[1, 3, 640, 640]`, `[1, 6, 8400]` anchor-free decoding + class-aware NMS `postprocess_yolo_onnx_output`, and original-frame coordinate restoration).
-- **Persistent General YOLO `.pt` Worker (`app/services/ai/pt_worker.py` + `pt_runtime.py`)**:
-  - When `ultralytics` is directly importable in `sys.executable`, `YOLODetectionModel` runs in-process.
-  - Under `.venv` (`Python 3.15.2`), `PTDetectionSession` spawns **one persistent worker subprocess per model session** using `YOLO_PYTHON_EXECUTABLE` (default `/home/sadickgalole/.venvs/vimas-yolo-cpu/bin/python`, `Python 3.12.16`, `torch 2.7.1+cpu`, `ultralytics 8.4.225`), making `YOLO26 nano` (`models/weights/yolo26n.pt`) `runtime_ready: true` for both Model Management activation and Video Analysis jobs without modifying `.venv` or `yolo26n.pt`.
-  - Conservative CPU defaults tuned from Phase 5E benchmarks on the Intel Core i5-6300U (2 physical cores / 4 threads):
-    - `ANALYSIS_WORKER_CONCURRENCY=1` (strictly 1 active video-analysis job at a time)
-    - `ONNX_INTRA_OP_THREADS=2`
-    - `ONNX_INTER_OP_THREADS=1`
-    - `ANALYSIS_DEFAULT_SAMPLING_FPS=2.0`
+- **True Container PTS:** Timestamps come from `ffprobe -select_streams v:0 -show_entries packet=pts_time,dts_time` (falling back to OpenCV `CAP_PROP_POS_MSEC` only if packet PTS is absent).
+- **Smooth Tracking Without Data Fabrication (`video_tracker.py`):**
+  - Supported sampling rates: `0.5 FPS`, `1 FPS`, `2 FPS` (default), `5 FPS`, and `Full frame rate (0)`.
+  - `consolidate_diffuse_detections` merges overlapping sub-boxes inside diffuse fire/smoke plumes, while `MultiObjectVideoTracker` stabilizes boxes with persistent track IDs (`#T1`, `#T2`, ...) and smooth visual interpolation between sampled frames — eliminating strobe flickering while keeping stored detections and Phase 5F JSON exports strictly grounded in real `inference_status: "analysed"` frames.
+- **Native Dimension Assessment & Non-Cropping Zoom/Pan:**
+  - Every player measures true intrinsic dimensions (`videoWidth × videoHeight`, e.g., portrait `576×1024` or landscape `640×424`) and defaults to **`Fit (Uncropped)`** (`0%` cropped detail), alongside `1:1 Actual`, `-`/`+` zoom buttons, a `25%–300%` slider, and synchronized dual-pane click-and-drag panning.
+- **Dual Preview & Legacy Container Normalization:**
+  - **LEFT (Original Video):** Plays the untouched source recording (`data/uploads/sources/`). For non-HTML5 containers (e.g., `.avi` `rawvideo`/`indeo5`/`mjpeg`), `GET /api/analysis/{job_id}/source-video` caches a PTS-exact H.264 stream (`data/uploads/source_previews/`) preserving original audio, while `?download_raw=true` returns the raw file.
+  - **RIGHT (AI Analyzed Video):** Plays the generated `{job_id}_annotated.mp4` (`data/uploads/analysis_output/`), muted during dual playback so source audio plays cleanly without echo.
 
 ---
 
-## 3. Frame Sampling, PTS Accuracy & Dual Preview Synchronization
+## 4. Contextual Video Information Overlay
 
-- **True Presentation Timestamps (PTS)**: Extracted via `ffprobe -select_streams v:0 -show_entries packet=pts_time,dts_time` (falling back to OpenCV `CAP_PROP_POS_MSEC` only if packet PTS is absent) rather than assuming `frame_index / FPS`.
-- **Spatial-Temporal Multi-Object Tracking & Truthful Sampling (`app/services/analysis/video_tracker.py`)**:
-  - Supported sampling rates are `0.5 FPS`, `1 FPS`, `2 FPS` (default), `5 FPS`, and `Full source frame rate` (`0`).
-  - `consolidate_diffuse_detections` merges heavily nested duplicate sub-boxes inside diffuse `fire` / `smoke` plumes, while `MultiObjectVideoTracker` associates detections across samples with persistent track IDs (`#T1`, `#T2`, ...) and EMA bounding-box stabilization.
-  - Between two consecutive inferenced samples `t_A` and `t_B`, `VideoAnalysisEngine` buffers intermediate unsampled frames and visually renders `interpolate_visual_tracks` (`[TRACKED (...)]` HUD badge) so continuous smoke, fire, or objects track smoothly without strobe blinking during 24–30 FPS playback, while stored `job.results`, Detections Table, and Phase 5F exports remain strictly limited to actual `inference_status: "analysed"` frames.
-- **Assessed Native Dimensions & Non-Cropping Zoom/Pan**:
-  - Every video viewer (`VideoAnalysis.tsx` Dual Preview, Expanded Video Modal, and `Events.tsx` clip/snapshot modal) assesses the intrinsic source dimensions (`videoWidth × videoHeight`, e.g., portrait `576×1024` `9:16` or landscape `640×424`) and renders `Fit (Uncropped)` with `0%` frame cropping, alongside `1:1 Actual`, Zoom Out (`-`), Zoom In (`+`), a `25%–300%` zoom slider, and synchronized dual-pane drag/scroll panning.
-- **Dual Preview & Audio**:
-  - **LEFT (Original Video)**: Streams the unmodified source file (`data/uploads/sources/...` or `raw/...`). For non-browser containers such as `.avi` (`msmpeg4v2`, `mjpeg`, `mpeg4`, `rawvideo`, `indeo5`), `GET /api/analysis/{job_id}/source-video` caches a PTS-exact H.264 stream copy (`-fps_mode passthrough`, zero overlays, retaining source audio) under `data/uploads/source_previews/`, while `?download_raw=true` downloads the untouched raw file.
-  - **RIGHT (AI Analyzed Video)**: Separate generated H.264 MP4 artifact under `data/uploads/analysis_output/{job_id}_annotated.mp4` (muted in the dual player so Original Video audio plays without echo).
+The **Contextual Video Information Overlay** (`GET /api/analysis/{job_id}/contextual-feed` + `ContextualVideoOverlay.tsx`) transforms raw JSON/JSONL analysis records, F02 events, and F11 vehicle sightings into clear, human-readable descriptions synchronized to the exact playback second — with an instant **`Context Overlay: On / Off`** toggle persisted in `localStorage`.
 
----
+### Visual Layout: Portrait vs. Landscape Adaptation
 
-## 4. Storage Separation & Security Boundaries
-
-- `data/uploads/sources/` — Untouched uploaded source videos (UUID filenames).
-- `data/uploads/source_previews/` — Browser-playable H.264 stream caches for legacy `.avi` containers.
-- `data/uploads/analysis_output/` — Generated `{job_id}_annotated.mp4` videos.
-- `data/uploads/analysis_results/` — Complete `{job_id}_results.json` artifacts (including per-frame sampling audit).
-- `PHASE5F_DATASET_DIR` (default `/home/sadickgalole/datasets/vimas_fire_smoke_videos`) — Strictly read-only, path-contained (`resolve_contained_dataset_path`), and never modified or deleted by queue removal or history cleanup.
-
----
-
-## 5. Starting & Operating VIMAS
-
-```bash
-# 1. Ensure PostgreSQL is running and migrations are at head (f8a4c2d91b05)
-docker compose up -d postgres
-cd ~/VIMAS/backend
-PYTHONPATH=. ../.venv/bin/alembic upgrade head
-
-# 2. Start the FastAPI backend on http://127.0.0.1:8000
-cd ~/VIMAS
-PYTHONPATH=backend .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
-
-# 3. Start the Vite SPA frontend on http://127.0.0.1:5173
-cd ~/VIMAS/frontend
-npm run dev
+```text
+  PORTRAIT VIDEO (uses empty black side gutters)       LANDSCAPE VIDEO (non-obstructive HUD)
+  ┌────────────┬─────────────────┬──────────────┐      ┌────────────────────────────────────────┐
+  │ LIVE SCENE │                 │ ● MONITORING │      │ ● MONITORING · 00:18                   │
+  │ (scrolling │   9:16 Video    │   00:18      │      │                                        │
+  │  bottom -> │   100% Uncut    │              │      │          16:9 / 4:3 Video              │
+  │   top)     │   Zero Overlap  │ ⚠ Fire alert │      │       Exact Native Dimensions          │
+  │            │                 │ 🚗 T 123 ABC │      │ ┌──────────────────────────────┐       │
+  │ • 2 people │                 │ 💨 Smoke     │      │ │ 00:18 · White truck entered  │       │
+  │ • Car stop │                 │   detected   │      │ └──────────────────────────────┘       │
+  └────────────┴─────────────────┴──────────────┘      └────────────────────────────────────────┘
 ```
+
+- **Strict Synchronization:** Scrubbing forward or backward updates the visible window immediately without revealing future spoilers.
+- **Role-Aware Privacy:** License plates in overlay commentary are automatically masked (`T *** ABC`) for `viewer` roles.
+- **Works Everywhere:** Seamless across Dual Preview, Expanded Video Modal, true OS Fullscreen (`requestFullscreen()`), Multi-Video Wall Spotlight, and Live Monitoring.
+
+---
+
+## 5. Seamless Multi-Video Analysis Wall, Opening-Frame Thumbnails & Drag-and-Drop
+
+The **Multi-Video Wall** tab (`AnalysisVideoWall.tsx`) turns completed analysis jobs into a synchronized forensic video wall:
+
+```text
+  ┌──────────────────────────┬─────────────────────────────────────────────────┐
+  │ ANALYZED VIDEOS (22)     │  SEAMLESS MULTI-VIDEO WALL (Frameless Default)  │
+  │ [Thumbnail BG + Scrim]   │  ┌─────────────────────┬───────────┬──────────┐ │
+  │ ┌──────────────────────┐ │  │                     │           │          │ │
+  │ │ ⠿ ☑ clip.mp4   #04BC │ │  │  Box 1 (Landscape)  │  Box 2    │  Box 3   │ │
+  │ │   00:42 · 18 dets    │═╪══╪═► Drop into Box 1   │ (Portrait)│(Portrait)│ │
+  │ └──────────────────────┘ │  │   (glowing target)  │           │          │ │
+  │ ┌──────────────────────┐ │  ├─────────────────────┴───────────┴──────────┤ │
+  │ │ ⠿ ☐ clip.mp4   #2A3E │ │  │  Box 4 (Landscape — playback undisturbed)  │ │
+  │ │   00:19 · Fire alert │ │  └────────────────────────────────────────────┘ │
+  │ └──────────────────────┘ │  Shortcut F: Full-Screen · Space: Play/Pause    │
+  └──────────────────────────┴─────────────────────────────────────────────────┘
+```
+
+### Key Capabilities
+- **Opening-Frame Thumbnail Backgrounds (`GET /api/analysis/{job_id}/thumbnail`):**
+  - Every entry in the **Analyzed Videos** panel displays its real opening-frame JPEG as a full-bleed background behind a dark readability scrim (`wall-thumb-scrim`), preserving crisp text contrast on both light and dark themes.
+  - Pure-black fade-in frames are automatically skipped to find the earliest visible opening frame, while genuinely dark nighttime videos safely keep frame 0.
+  - Each card also displays a deterministic short ID badge (e.g., `#04BC` vs. `#2A3E`) so videos sharing the exact same filename are immediately distinguishable.
+  - Thumbnails are extracted via **isolated `ffmpeg` subprocesses** (max 2 concurrent) and cached permanently under `data/analysis/thumbnails/` — zero impact on the FastAPI backend process and < 1 ms on repeat loads.
+- **Direct Drag-and-Drop Assignment:**
+  - The **Analyzed Videos** panel opens in both **Frameless View** and **Edit Mode**.
+  - Drag any video directly onto any wall cube (empty or occupied) — valid drop targets glow with `"Drop into Box N"` / `"Drop to replace Box N"` overlays, and an open-cube drop bar appears whenever empty slots remain.
+  - Dropping assigns only the target cube (`assignJobToSlot`), so playback on all other cubes continues without interruption.
+- **Slot-Locked `Analyzed ↔ Original` Switching:**
+  - Switching globally or per-box keeps **Box `k` locked to the same `jobId`**, preserving exact `currentTime`, play/pause state, and playback speed.
+- **Mixed Portrait & Landscape Edge-to-Edge Packing (`seamlessWallLayout.ts`):**
+  - Default **Frameless View** removes borders, gaps, and editing chrome and packs mixed landscape and portrait clips flush together with zero distortion.
+  - **Edit Layout / Done Editing (`Esc`)** reveals slot frames, selection outlines, drag-to-swap handles, mini detection timelines, and layout presets (`1`, `2`, `4`, `6`, `9`, `Custom 1–12`).
+- **Full-Screen Wall Mode (`F` / `Esc`) & Keyboard Shortcuts:**
+  - Press **`F`** to hide the sidebar, topbars, and toolbars so videos fill `100vw × 100vh` (defaulting to **`0%` crop Full Frame**, toggleable to Fill Zoom with **`Z`**).
+  - Full-screen hover HUD & shortcuts: **`Space` / `P`** (Play/Pause All), **`A`** (Analyzed ↔ Original), **`M`** (Mute/Unmute All), **`Z`** (Full Frame / Fill Zoom), **`F` / `Esc`** (Exit Full Screen).
+- **Cross-Video Forensic Query (`POST /api/analysis/wall/query`) & Spotlight Modal:**
+  - Filter by **Same Day**, **Same Week**, Today, Last 30 Days, Custom Range, Site, Review Status, Detected Classes, or Bilingual EN/SW search across filenames, F02 events, and F11 vehicle plates/colours.
+  - Click any cube to expand it in the **Spotlight Modal** (`1×–4×` zoom/pan, Contextual Video Overlay, clickable match markers, inline Human Review, `←`/`→` navigation, and 1-click Dual Player handoff).
+
+---
+
+## 6. Storage Boundaries & Security
+
+- `data/uploads/sources/` — Untouched uploaded original videos.
+- `data/uploads/source_previews/` — PTS-exact H.264 browser preview caches for legacy `.avi` containers.
+- `data/uploads/analysis_output/` — Generated `{job_id}_annotated.mp4` artifacts.
+- `data/uploads/analysis_results/` — Complete `{job_id}_results.json` files powering the Contextual Overlay & Phase 5F export.
+- `data/analysis/thumbnails/` — Cached opening-frame JPEG previews (`{job_id}_source.jpg` / `{job_id}_annotated.jpg`), strictly ownership-enforced (HTTP `401` unauthenticated, HTTP `404` non-owner anti-enumeration).
+- `PHASE5F_DATASET_DIR` — Strictly read-only and path-contained; never written to or deleted by VIMAS.

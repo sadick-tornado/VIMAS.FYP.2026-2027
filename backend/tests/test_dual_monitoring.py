@@ -78,6 +78,12 @@ class _FakePool:
         pass
 
 
+@pytest.fixture(autouse=True)
+def _allow_mock_pt_stubs(monkeypatch):
+    """Dual-monitoring unit tests use plain-byte stub .pt files with a mocked Ultralytics module."""
+    monkeypatch.setattr(settings, "allow_unsafe_pytorch_pickle", True)
+
+
 def _setup_test_db(monkeypatch):
     engine = create_engine(
         "sqlite://",

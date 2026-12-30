@@ -1,0 +1,153 @@
+{
+  "schema_version": "vimas.vehicle_intelligence.manifest.v1",
+  "generated_at": "2026-12-21T07:06:37.205877+00:00",
+  "weights_dir": "models/weights/vehicle_intelligence",
+  "components": {
+    "fast_alpr": {
+      "license": "MIT",
+      "detector_model": "yolo-v9-t-384-license-plate-end2end",
+      "ocr_models": [
+        "cct-s-v2-global-model",
+        "cct-xs-v2-global-model"
+      ],
+      "default_ocr_model": "cct-s-v2-global-model",
+      "status": "ready"
+    },
+    "openvino_vehicle_attributes": {
+      "license": "Apache-2.0",
+      "model_name": "vehicle-attributes-recognition-barrier-0039",
+      "files": {
+        "vehicle-attributes-recognition-barrier-0039.xml": {
+          "path": "openvino_vehicle_attributes/vehicle-attributes-recognition-barrier-0039.xml",
+          "size_bytes": 34467,
+          "sha256": "235ecf95c739b18fd462b6021c19b73e5b27a192af196e6414e530e74de2853b"
+        },
+        "vehicle-attributes-recognition-barrier-0039.bin": {
+          "path": "openvino_vehicle_attributes/vehicle-attributes-recognition-barrier-0039.bin",
+          "size_bytes": 2504020,
+          "sha256": "2505925341d19d2bd9909a29a7e3c1adcb2195ba120cb45f19dd859af74896da"
+        }
+      },
+      "outputs": [
+        {
+          "name": "type",
+          "shape": [
+            1,
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "name": "color",
+          "shape": [
+            1,
+            7,
+            1,
+            1
+          ]
+        }
+      ],
+      "status": "ready"
+    },
+    "vehicledino_int8": {
+      "license": "Apache-2.0",
+      "repo": "wms2537/VehicleDINO",
+      "experimental": true,
+      "files": {
+        "vehicledino_dinov2_int8.onnx": {
+          "path": "vehicledino/vehicledino_dinov2_int8.onnx",
+          "size_bytes": 145542519,
+          "sha256": "c8ad401d0fe1f319ab59a12ad0033ac932741823dc732ab461c73d614467870c"
+        },
+        "vehicledino_makes.json": {
+          "path": "vehicledino/vehicledino_makes.json",
+          "size_bytes": 2089,
+          "sha256": "135139a337cc658c2e9ae91760146dcec94f26fc73cacd6d72cd21cd73652bfa"
+        },
+        "vehicledino_models.json": {
+          "path": "vehicledino/vehicledino_models.json",
+          "size_bytes": 31394,
+          "sha256": "57b890932388c5b56f5004cdd7c833ec94e583cb62a9b5fb0b8abd0c56260b44"
+        }
+      },
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            "batch_size",
+            3,
+            560,
+            560
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "det_classes",
+          "shape": [
+            "batch_size",
+            300,
+            5
+          ]
+        },
+        {
+          "name": "det_boxes",
+          "shape": [
+            "batch_size",
+            300,
+            4
+          ]
+        },
+        {
+          "name": "vehicle_types",
+          "shape": [
+            "batch_size",
+            "Addvehicle_types_dim_1",
+            8
+          ]
+        },
+        {
+          "name": "makes",
+          "shape": [
+            "batch_size",
+            "Addvehicle_types_dim_1",
+            164
+          ]
+        },
+        {
+          "name": "models",
+          "shape": [
+            "batch_size",
+            "Addmodels_dim_1",
+            2005
+          ]
+        },
+        {
+          "name": "reid_embeds",
+          "shape": [
+            "batch_size",
+            "Reshapereid_embeds_dim_1",
+            "Reshapereid_embeds_dim_2"
+          ]
+        },
+        {
+          "name": "ocr_logits",
+          "shape": [
+            "batch_size",
+            "Addocr_logits_dim_1",
+            "Addocr_logits_dim_2",
+            37
+          ]
+        }
+      ],
+      "status": "ready"
+    }
+  },
+  "cpu_smoke_benchmark_ms": {
+    "fast_alpr_cct-s-v2-global-model": 131.44,
+    "fast_alpr_cct-xs-v2-global-model": 94.65,
+    "openvino_vehicle_attributes": 4.43,
+    "vehicledino_int8": 7775.55
+  }
+}

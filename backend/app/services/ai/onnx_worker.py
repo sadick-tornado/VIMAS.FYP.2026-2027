@@ -2,7 +2,7 @@
 
 Designed to execute either in-process (when ``onnxruntime`` is installed in the current
 interpreter) or as a persistent isolated subprocess under the compatible Python 3.12
-ONNX Runtime environment (``/home/sadickgalole/.venvs/vimas-phase5e-bench/bin/python``).
+ONNX Runtime environment configured via ``ONNX_PYTHON_EXECUTABLE`` (default ``~/.venvs/vimas-phase5e-bench/bin/python``).
 
 Deliberately imports ZERO ``app.*``, ``pydantic``, or ``sqlalchemy`` modules so it can run
 inside lightweight isolated inference virtual environments without backend ORM dependencies.
@@ -22,6 +22,23 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+
+def _bootstrap_offline_env() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "vimas_offline_env", Path(__file__).resolve().parent / "offline_env.py"
+    )
+    if spec is None or spec.loader is None:
+        return
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    module.apply_offline_telemetry_env(allow_downloads=False)
+
+
+_bootstrap_offline_env()
 
 try:
     import psutil
@@ -426,6 +443,7 @@ def _read_exact(stream: Any, nbytes: int) -> bytes:
 def run_worker_server(
     model_path: str,
     *,
+    expected_sha256: str | None = None,
     intra_op_threads: int = 2,
     inter_op_threads: int = 1,
     role: str = "fire_smoke",
@@ -435,12 +453,18 @@ def run_worker_server(
     stdin_buf = sys.stdin.buffer
 
     try:
+        # SEC-005: verify pinned SHA-256 BEFORE ONNX Runtime parses the model file.
+        actual_sha = sha256_file(model_path)
+        if expected_sha256 and actual_sha.lower() != expected_sha256.strip().lower():
+            raise ValueError(
+                f"ONNX SHA-256 mismatch for {model_path}: expected {expected_sha256}, got {actual_sha}"
+            )
         sess, meta = create_ort_cpu_session(
             model_path,
             intra_op_threads=intra_op_threads,
             inter_op_threads=inter_op_threads,
         )
-        meta["sha256"] = sha256_file(model_path)
+        meta["sha256"] = actual_sha
     except Exception as exc:
         stdout_text.write(json.dumps({"status": "error", "error": str(exc)}) + "\n")
         stdout_text.flush()
@@ -588,6 +612,7 @@ def main(argv: list[str] | None = None) -> int:
 
     return run_worker_server(
         args.model,
+        expected_sha256=args.expected_sha256,
         intra_op_threads=args.intra_threads,
         inter_op_threads=args.inter_threads,
         role=args.role,

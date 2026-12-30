@@ -7,7 +7,8 @@ import {
   type SecurityRole,
   type User,
 } from '../services/api';
-import { EmptyState, LoadingIndicator, Modal, Notice, PageTitle, PasswordInput } from '../components/ui';
+import { EmptyState, LoadingIndicator, Modal, Notice, SecondaryHeader, type SubTab, PasswordInput } from '../components/ui';
+import { useConfirm } from '../components/ConfirmDialog';
 
 const roleHelp: Record<string, string> = {
   admin: 'Full access to the application, accounts, settings, and security logs.',
@@ -16,6 +17,7 @@ const roleHelp: Record<string, string> = {
 };
 
 export default function SecurityUsers({ currentUser }: { currentUser: User }) {
+  const confirm = useConfirm();
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [roles, setRoles] = useState<SecurityRole[]>([]);
   const [busy, setBusy] = useState(true);
@@ -64,6 +66,7 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
       setName('');
       setEmail('');
       setPassword('');
+      setActiveTab('accounts');
       setSuccess('Account created. Give the user their initial password securely.');
       await load();
     } catch (cause) {
@@ -136,9 +139,15 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
   };
 
   const deleteUser = async (user: ManagedUser) => {
-    if (!window.confirm(
-      `Permanently delete ${user.name} (${user.email})? Their account and video-analysis history will be deleted. Security logs are retained. Deactivation is reversible and safer.`,
-    )) return;
+    const confirmed = await confirm({
+      title: 'Delete user account?',
+      message: `Permanently delete ${user.name} (${user.email})? Their account and private video-analysis history will be removed while security audit logs remain preserved.`,
+      consequences: 'Deactivating an account is reversible and safer than permanent deletion.',
+      confirmLabel: 'Delete Account',
+      cancelLabel: 'Keep Account',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setSaving(true);
     setError('');
     setSuccess('');
@@ -153,15 +162,24 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
     }
   };
 
+  type UserTab = 'accounts' | 'create' | 'roles';
+  const [activeTab, setActiveTab] = useState<UserTab>('accounts');
+
+  const userTabs: SubTab<UserTab>[] = [
+    { id: 'accounts', label: 'User Accounts', icon: Users, badge: users.length || undefined },
+    { id: 'create', label: 'Create Account', icon: UserPlus },
+    { id: 'roles', label: 'Roles & Permissions', icon: Shield, badge: roles.length || undefined },
+  ];
+
   return (
     <div className="view security-view">
-      <PageTitle
-        eyebrow="SECURITY ADMINISTRATION"
-        title="User management"
-        subtitle="Manage accounts and assign the fixed, server-enforced VIMAS role permissions."
+      <SecondaryHeader<UserTab>
+        tabs={userTabs}
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
         actions={(
-          <button type="button" className="button button-secondary" onClick={() => void load()} disabled={busy}>
-            <RefreshCw size={15} className={busy ? 'spin' : ''} />
+          <button type="button" className="button button-secondary button-sm" onClick={() => void load()} disabled={busy}>
+            <RefreshCw size={14} className={busy ? 'spin' : ''} />
             Refresh
           </button>
         )}
@@ -170,14 +188,16 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
       {error && <Notice kind="error">{error}</Notice>}
       {success && <Notice kind="success">{success}</Notice>}
 
-      <section className="panel security-role-panel">
-        <div className="panel-heading">
-          <div>
-            <h2>Roles & permissions</h2>
-            <p>Permissions are checked by the API on every request.</p>
+      {/* TAB 3: ROLES & PERMISSIONS */}
+      {activeTab === 'roles' && (
+        <section className="panel security-role-panel">
+          <div className="panel-heading">
+            <div>
+              <h2>Roles & permissions</h2>
+              <p>Permissions are checked by the API on every request.</p>
+            </div>
+            <span className="panel-heading-icon"><Shield size={18} /></span>
           </div>
-          <span className="panel-heading-icon"><Shield size={18} /></span>
-        </div>
         <div className="security-role-grid">
           {roles.map(item => (
             <article className="security-role-card" key={item.id}>
@@ -199,9 +219,11 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
           ))}
         </div>
       </section>
+      )}
 
-      <div className="security-admin-grid">
-        <section className="panel security-create-panel">
+      {/* TAB 2: CREATE ACCOUNT */}
+      {activeTab === 'create' && (
+        <section className="panel security-create-panel" style={{ maxWidth: '640px', margin: '0 auto' }}>
           <div className="panel-heading">
             <div>
               <h2>Create account</h2>
@@ -235,7 +257,10 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
             </button>
           </form>
         </section>
+      )}
 
+      {/* TAB 1: ACCOUNTS LIST */}
+      {activeTab === 'accounts' && (
         <section className="panel security-users-panel">
           <div className="panel-heading">
             <div>
@@ -300,7 +325,7 @@ export default function SecurityUsers({ currentUser }: { currentUser: User }) {
             </div>
           )}
         </section>
-      </div>
+      )}
 
       <Modal
         open={editingId !== null}

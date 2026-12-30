@@ -24,6 +24,41 @@ except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
 
 
+def _load_offline_env_module():
+    """PRV-004: load stdlib-only offline/telemetry opt-out helper before importing torch/ultralytics."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "vimas_offline_env", Path(__file__).resolve().parent / "offline_env.py"
+    )
+    module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules[spec.name] = module  # type: ignore[union-attr]
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module
+
+
+_load_offline_env_module().apply_offline_telemetry_env(allow_downloads=False)
+
+
+def _load_integrity_module():
+    """SEC-005: load the stdlib-only integrity gate by file path (this worker imports no ``app.*`` package)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "vimas_model_integrity", Path(__file__).resolve().parent / "model_integrity.py"
+    )
+    module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules[spec.name] = module  # type: ignore[union-attr]
+    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    return module
+
+
+def _guard(path: Path, expected_sha256: str | None, allow_unsafe: bool) -> str:
+    """Hash + static opcode scan BEFORE torch/ultralytics can unpickle anything (defence in depth vs the parent)."""
+    integrity = _load_integrity_module()
+    return integrity.verify_before_load(path, expected_sha256, allow_unsafe=allow_unsafe)
+
+
 def sha256_file(path: str | Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
@@ -66,20 +101,18 @@ def inspect_pt_artifact(
     *,
     expected_sha256: str | None = None,
     intra_threads: int = 2,
+    allow_unsafe: bool = False,
 ) -> dict[str, Any]:
-    import torch  # type: ignore[import-not-found]
-    from ultralytics import YOLO  # type: ignore[import-not-found]
-    import ultralytics  # type: ignore[import-not-found]
-
     path = Path(model_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"YOLO .pt weights file does not exist: {path}")
 
-    actual_sha = sha256_file(path)
-    if expected_sha256 and actual_sha.lower() != expected_sha256.strip().lower():
-        raise ValueError(
-            f"Weights SHA-256 mismatch for {path}: expected {expected_sha256}, got {actual_sha}"
-        )
+    # SEC-005: verify BEFORE importing torch/ultralytics or touching the pickle.
+    actual_sha = _guard(path, expected_sha256, allow_unsafe)
+
+    import torch  # type: ignore[import-not-found]
+    from ultralytics import YOLO  # type: ignore[import-not-found]
+    import ultralytics  # type: ignore[import-not-found]
 
     torch.set_num_threads(max(1, int(intra_threads)))
     model = YOLO(str(path))
@@ -105,21 +138,25 @@ def run_worker_server(
     *,
     intra_threads: int = 2,
     role: str = "general",
+    expected_sha256: str | None = None,
+    allow_unsafe: bool = False,
 ) -> int:
     stdout_text = sys.stdout
     stdin_buf = sys.stdin.buffer
 
     try:
+        path = Path(model_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"YOLO .pt weights file does not exist: {path}")
+        # SEC-005: verify BEFORE importing torch/ultralytics or touching the pickle.
+        sha = _guard(path, expected_sha256, allow_unsafe)
+
         import torch  # type: ignore[import-not-found]
         from ultralytics import YOLO  # type: ignore[import-not-found]
 
         torch.set_num_threads(max(1, int(intra_threads)))
-        path = Path(model_path).expanduser().resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"YOLO .pt weights file does not exist: {path}")
         model = YOLO(str(path))
         class_map = _normalize_names(getattr(model, "names", None))
-        sha = sha256_file(path)
     except Exception as exc:
         stdout_text.write(json.dumps({"status": "error", "error": str(exc)}) + "\n")
         stdout_text.flush()
@@ -261,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-sha256", default=None)
     parser.add_argument("--intra-threads", type=int, default=2)
     parser.add_argument("--role", default="general")
+    parser.add_argument("--allow-unsafe-pickle", action="store_true")
     args = parser.parse_args(argv)
 
     if args.inspect:
@@ -269,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.model,
                 expected_sha256=args.expected_sha256,
                 intra_threads=args.intra_threads,
+                allow_unsafe=args.allow_unsafe_pickle,
             )
             meta["classes"] = {str(k): v for k, v in meta["classes"].items()}
             sys.stdout.write(json.dumps({"ok": True, "metadata": meta}) + "\n")
@@ -283,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         args.model,
         intra_threads=args.intra_threads,
         role=args.role,
+        expected_sha256=args.expected_sha256,
+        allow_unsafe=args.allow_unsafe_pickle,
     )
 
 

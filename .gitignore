@@ -3,6 +3,14 @@
 .env.local
 .env.*.local
 *.env
+!.env.example
+*.token
+bootstrap_admin.token
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
 
 # Python & Virtual Environments
 .venv/
@@ -13,16 +21,25 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
+.eggs/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
 
-# Databases & SQLite
+# Databases, Backups & SQLite
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.dump
+*.bak
+backups/
 
 # Node.js / Vite / Frontend
 node_modules/
@@ -47,23 +64,45 @@ Thumbs.db
 *.pid
 *.seed
 *.pid.lock
+*.tmp
+.cache/
 
-# Data Directory & Runtime Uploads/Logs/Recordings/Snapshots
+# Data Directory & Runtime Media/Analysis/Evidence/Logs/Backups
 data/recordings/*
 data/snapshots/*
 data/uploads/*
 data/logs/*
+data/demo/*
+data/analysis/*
+data/evidence/*
+data/backups/*
+data/*.token
 !data/recordings/.gitkeep
 !data/snapshots/.gitkeep
 !data/uploads/.gitkeep
 !data/logs/.gitkeep
+!data/demo/.gitkeep
 !data/*/.gitkeep
 !data/**/.gitkeep
 
-# AI / Machine Learning Model Weights
+# AI / Machine Learning Model Weights (top-level and nested subdirectories)
 models/weights/*.pt
+models/weights/*.pth
 models/weights/*.onnx
 models/weights/*.bin
+models/weights/*.xml
 models/weights/*.engine
 models/weights/*.safetensors
+models/weights/*.tflite
+models/weights/*.weights
+models/weights/**/*.pt
+models/weights/**/*.pth
+models/weights/**/*.onnx
+models/weights/**/*.bin
+models/weights/**/*.xml
+models/weights/**/*.engine
+models/weights/**/*.safetensors
+models/weights/**/*.tflite
+models/weights/**/*.weights
 !models/weights/.gitkeep
+!models/weights/vehicle_intelligence/manifest.json

@@ -20,21 +20,39 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
+import time
 from typing import Any
 from uuid import uuid4
 
 import cv2
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
-from app.database.models import VideoAnalysisBatch, VideoAnalysisJob
+from app.database.models import (
+    CaseSourceLink,
+    Detection,
+    Event as EventRecord,
+    EventDetection,
+    EventTrack,
+    EvidenceAsset,
+    IncidentCase,
+    ObjectTrack,
+    ReviewRecord,
+    VehicleSighting,
+    VideoAnalysisBatch,
+    VideoAnalysisJob,
+)
 from app.database.session import SessionLocal
 from app.services.analysis.dataset_import import is_contained_in_dataset_root
 from app.services.analysis.engine import (
     EngineModelSpec,
     EngineRunRequest,
     VideoAnalysisEngine,
+)
+from app.services.observations.service import (
+    ingest_completed_video_analysis_job,
+    validate_f01_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,6 +185,19 @@ class AnalysisJob:
     human_review: dict[str, Any] = field(default_factory=dict)
     runtime_stats: dict[str, Any] = field(default_factory=dict)
     hidden_from_queue: bool = False
+
+    source_id: str | None = None
+    site_id: str | None = None
+    area_id: str | None = None
+    site_zone_id: str | None = None
+    camera_inventory_id: str | None = None
+    camera_id: str | None = None
+    model_provenance: dict[str, Any] = field(default_factory=dict)
+    f02_ingested_at: str | None = None
+    f02_ingest_status: str | None = None
+    f02_ingest_error: str | None = None
+    f05_evaluation_status: str | None = None
+    f05_evaluation_error: str | None = None
 
     cancel: Event = field(default_factory=Event)
     created_at: str = field(default_factory=lambda: utcnow().isoformat())
@@ -481,6 +512,18 @@ class AnalysisManager:
                     human_review=dict(job.human_review or {}),
                     runtime_stats=dict(job.runtime_stats or {}),
                     hidden_from_queue=bool(job.hidden_from_queue),
+                    source_id=job.source_id,
+                    site_id=job.site_id,
+                    area_id=job.area_id,
+                    site_zone_id=job.site_zone_id,
+                    camera_inventory_id=job.camera_inventory_id,
+                    camera_id=job.camera_id,
+                    model_provenance=dict(job.model_provenance or {}),
+                    f02_ingested_at=parse_datetime(job.f02_ingested_at),
+                    f02_ingest_status=job.f02_ingest_status,
+                    f02_ingest_error=job.f02_ingest_error,
+                    f05_evaluation_status=job.f05_evaluation_status,
+                    f05_evaluation_error=job.f05_evaluation_error,
                     error=job.error,
                     created_at=created_at,
                     started_at=started_at,
@@ -531,6 +574,23 @@ class AnalysisManager:
                 record.human_review = dict(job.human_review or {})
                 record.runtime_stats = dict(job.runtime_stats or {})
                 record.hidden_from_queue = bool(job.hidden_from_queue)
+                if job.source_id is not None:
+                    record.source_id = job.source_id
+                record.site_id = job.site_id
+                record.area_id = job.area_id
+                record.site_zone_id = job.site_zone_id
+                record.camera_inventory_id = job.camera_inventory_id
+                record.camera_id = job.camera_id
+                if job.model_provenance:
+                    record.model_provenance = dict(job.model_provenance)
+                if job.f02_ingested_at is not None:
+                    record.f02_ingested_at = parse_datetime(job.f02_ingested_at)
+                if job.f02_ingest_status is not None:
+                    record.f02_ingest_status = job.f02_ingest_status
+                    record.f02_ingest_error = job.f02_ingest_error
+                if job.f05_evaluation_status is not None:
+                    record.f05_evaluation_status = job.f05_evaluation_status
+                    record.f05_evaluation_error = job.f05_evaluation_error
                 record.error = job.error
                 record.started_at = started_at
                 record.finished_at = finished_at
@@ -589,6 +649,18 @@ class AnalysisManager:
             human_review=dict(record.human_review or {}),
             runtime_stats=runtime_stats,
             hidden_from_queue=bool(record.hidden_from_queue),
+            source_id=record.source_id,
+            site_id=record.site_id,
+            area_id=record.area_id,
+            site_zone_id=record.site_zone_id,
+            camera_inventory_id=record.camera_inventory_id,
+            camera_id=record.camera_id,
+            model_provenance=dict(record.model_provenance or {}),
+            f02_ingested_at=format_datetime(record.f02_ingested_at),
+            f02_ingest_status=record.f02_ingest_status,
+            f02_ingest_error=record.f02_ingest_error,
+            f05_evaluation_status=record.f05_evaluation_status,
+            f05_evaluation_error=record.f05_evaluation_error,
             created_at=format_datetime(record.created_at) or utcnow().isoformat(),
             started_at=format_datetime(record.started_at),
             finished_at=format_datetime(record.finished_at),
@@ -619,6 +691,12 @@ class AnalysisManager:
         source_group_id: str | None = None,
         original_sha256: str | None = None,
         video_metadata: dict[str, Any] | None = None,
+        site_id: str | None = None,
+        area_id: str | None = None,
+        site_zone_id: str | None = None,
+        camera_inventory_id: str | None = None,
+        camera_id: str | None = None,
+        vehicle_intelligence: dict[str, Any] | None = None,
         initial_state: str = "QUEUED",
         auto_start: bool = True,
     ) -> AnalysisJob:
@@ -640,6 +718,26 @@ class AnalysisManager:
                 raise FileNotFoundError(f"Selected model weights not found: {sp_weights}")
         if not owner_id:
             raise ValueError("Authenticated owner_id is required")
+
+        f01_ctx = {
+            "site_id": None,
+            "area_id": None,
+            "site_zone_id": None,
+            "camera_inventory_id": None,
+            "camera_id": None,
+        }
+        if any(v is not None for v in (site_id, area_id, site_zone_id, camera_inventory_id, camera_id)):
+            with self._session_factory() as db:
+                resolved_ctx = validate_f01_context(
+                    db,
+                    site_id=site_id,
+                    area_id=area_id,
+                    site_zone_id=site_zone_id,
+                    camera_inventory_id=camera_inventory_id,
+                    camera_id=camera_id,
+                )
+                for k in f01_ctx:
+                    f01_ctx[k] = resolved_ctx[k]
 
         safe_name = Path((source_filename or orig_resolved.name).replace("\\", "/")).name
         norm_sampling = (
@@ -699,6 +797,7 @@ class AnalysisManager:
                 "multi_model": len(active_specs) > 1,
                 "model_ids": [s.model_id for s in active_specs if s.model_id],
                 "selected_models": [asdict(s) for s in active_specs],
+                "vehicle_intelligence": dict(vehicle_intelligence) if vehicle_intelligence else None,
             },
             video_duration_s=vmeta.get("duration_seconds"),
             source_fps=vmeta.get("fps"),
@@ -706,6 +805,11 @@ class AnalysisManager:
             resolution_height=vmeta.get("height"),
             video_codec=vmeta.get("codec_name"),
             total_frames=int(vmeta.get("nb_frames") or 0),
+            site_id=f01_ctx["site_id"],
+            area_id=f01_ctx["area_id"],
+            site_zone_id=f01_ctx["site_zone_id"],
+            camera_inventory_id=f01_ctx["camera_inventory_id"],
+            camera_id=f01_ctx["camera_id"],
         )
 
         changed_positions: list[AnalysisJob] = []
@@ -1190,11 +1294,245 @@ class AnalysisManager:
             except OSError:
                 logger.exception("Could not remove analysis artifact: %s", candidate)
 
+    @classmethod
+    def _unlink_managed_evidence_keys(cls, storage_keys: list[tuple[str, str]]) -> None:
+        """Delete unreferenced job-owned evidence/crop files strictly inside ``settings.storage_dir``."""
+        if not storage_keys:
+            return
+        storage_root = Path(settings.storage_dir).expanduser().resolve()
+        for domain, rel_key in storage_keys:
+            if domain != "storage" or not rel_key:
+                continue
+            try:
+                candidate = (storage_root / rel_key).resolve()
+                if is_contained_in_dataset_root(candidate):
+                    continue
+                if storage_root not in candidate.parents:
+                    continue
+                if candidate.is_file():
+                    candidate.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not remove job evidence file: %s/%s", domain, rel_key)
+
+    @classmethod
+    def _cleanup_job_derived_records(
+        cls,
+        db: Any,
+        record: VideoAnalysisJob,
+    ) -> list[tuple[str, str]]:
+        """Atomically purge unlinked derived records/crops and preserve PRIVATE_JOB scope on case-retained rows.
+
+        Prevents VIMAS-AUD-SEC-003 where ``ON DELETE SET NULL`` on ``job_id`` previously declassified
+        retained events, detections, tracks, evidence, vehicle sightings, and cases.
+        Returns managed ``(storage_domain, storage_key)`` pairs safe to unlink after DB commit.
+        """
+        jid = str(record.id)
+        owner_id = str(record.user_id)
+
+        case_event_pairs = list(
+            db.execute(
+                select(CaseSourceLink.case_id, CaseSourceLink.event_id)
+                .join(EventRecord, EventRecord.id == CaseSourceLink.event_id)
+                .where(EventRecord.job_id == jid)
+            ).all()
+        )
+        case_sighting_pairs = list(
+            db.execute(
+                select(CaseSourceLink.case_id, CaseSourceLink.vehicle_sighting_id)
+                .join(VehicleSighting, VehicleSighting.id == CaseSourceLink.vehicle_sighting_id)
+                .where(VehicleSighting.job_id == jid)
+            ).all()
+        )
+        retained_case_ids = {str(cid) for cid, _ in case_event_pairs if cid} | {
+            str(cid) for cid, _ in case_sighting_pairs if cid
+        }
+        retained_event_ids = {str(eid) for _, eid in case_event_pairs if eid}
+        retained_sighting_ids = {str(sid) for _, sid in case_sighting_pairs if sid}
+
+        retained_det_ids: set[str] = set()
+        retained_track_ids: set[str] = set()
+        retained_asset_ids: set[str] = set()
+        if retained_event_ids:
+            retained_det_ids = {
+                str(did)
+                for did in db.scalars(
+                    select(EventDetection.detection_id).where(
+                        EventDetection.event_id.in_(retained_event_ids)
+                    )
+                ).all()
+            }
+            retained_track_ids = {
+                str(tid)
+                for tid in db.scalars(
+                    select(EventTrack.track_id).where(EventTrack.event_id.in_(retained_event_ids))
+                ).all()
+            }
+            retained_sightings = list(
+                db.scalars(
+                    select(VehicleSighting).where(
+                        VehicleSighting.job_id == jid,
+                        VehicleSighting.event_id.in_(retained_event_ids),
+                    )
+                ).all()
+            )
+            for s_row in retained_sightings:
+                retained_sighting_ids.add(str(s_row.id))
+                for aid in (
+                    s_row.vehicle_crop_evidence_id,
+                    s_row.plate_crop_evidence_id,
+                    s_row.full_frame_evidence_id,
+                ):
+                    if aid:
+                        retained_asset_ids.add(str(aid))
+            for aid in db.scalars(
+                select(EvidenceAsset.id).where(
+                    EvidenceAsset.event_id.in_(retained_event_ids)
+                )
+            ).all():
+                retained_asset_ids.add(str(aid))
+
+        if retained_sighting_ids:
+            for s_row in db.scalars(
+                select(VehicleSighting).where(VehicleSighting.id.in_(retained_sighting_ids))
+            ).all():
+                if s_row.track_id:
+                    retained_track_ids.add(str(s_row.track_id))
+                for aid in (
+                    s_row.vehicle_crop_evidence_id,
+                    s_row.plate_crop_evidence_id,
+                    s_row.full_frame_evidence_id,
+                ):
+                    if aid:
+                        retained_asset_ids.add(str(aid))
+
+        if retained_case_ids:
+            db.execute(
+                update(IncidentCase)
+                .where(IncidentCase.id.in_(retained_case_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id)
+            )
+        if retained_event_ids:
+            db.execute(
+                update(EventRecord)
+                .where(EventRecord.id.in_(retained_event_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id, job_id=None)
+            )
+            db.execute(
+                update(ReviewRecord)
+                .where(ReviewRecord.event_id.in_(retained_event_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id, job_id=None)
+            )
+        if retained_sighting_ids:
+            db.execute(
+                update(VehicleSighting)
+                .where(VehicleSighting.id.in_(retained_sighting_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id, job_id=None)
+            )
+        if retained_det_ids:
+            db.execute(
+                update(Detection)
+                .where(Detection.id.in_(retained_det_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id, job_id=None)
+            )
+        if retained_track_ids:
+            db.execute(
+                update(ObjectTrack)
+                .where(ObjectTrack.id.in_(retained_track_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id, job_id=None)
+            )
+        if retained_asset_ids:
+            db.execute(
+                update(EvidenceAsset)
+                .where(EvidenceAsset.id.in_(retained_asset_ids))
+                .values(visibility_scope="PRIVATE_JOB", owner_user_id=owner_id, job_id=None)
+            )
+
+        purge_sighting_conds = [VehicleSighting.job_id == jid]
+        if retained_sighting_ids:
+            purge_sighting_conds.append(~VehicleSighting.id.in_(retained_sighting_ids))
+        if retained_event_ids:
+            purge_sighting_conds.append(
+                or_(
+                    VehicleSighting.event_id.is_(None),
+                    ~VehicleSighting.event_id.in_(retained_event_ids),
+                )
+            )
+        purge_sightings = list(db.scalars(select(VehicleSighting).where(*purge_sighting_conds)).all())
+        crop_asset_ids_to_purge: set[str] = set()
+        for s_row in purge_sightings:
+            for aid in (
+                s_row.vehicle_crop_evidence_id,
+                s_row.plate_crop_evidence_id,
+                s_row.full_frame_evidence_id,
+            ):
+                if aid and str(aid) not in retained_asset_ids:
+                    crop_asset_ids_to_purge.add(str(aid))
+            db.delete(s_row)
+
+        purge_asset_cond = (
+            or_(EvidenceAsset.job_id == jid, EvidenceAsset.id.in_(crop_asset_ids_to_purge))
+            if crop_asset_ids_to_purge
+            else (EvidenceAsset.job_id == jid)
+        )
+        purge_asset_stmt = select(EvidenceAsset).where(purge_asset_cond)
+        if retained_asset_ids:
+            purge_asset_stmt = purge_asset_stmt.where(~EvidenceAsset.id.in_(retained_asset_ids))
+        purge_asset_rows = list(db.scalars(purge_asset_stmt).all())
+        candidate_disk_keys = [
+            (str(a.storage_domain), str(a.storage_key))
+            for a in purge_asset_rows
+            if a.storage_domain == "storage" and a.storage_key
+        ]
+        for a_row in purge_asset_rows:
+            db.delete(a_row)
+
+        rev_conds = [ReviewRecord.job_id == jid]
+        if retained_event_ids:
+            rev_conds.append(
+                or_(ReviewRecord.event_id.is_(None), ~ReviewRecord.event_id.in_(retained_event_ids))
+            )
+        db.execute(delete(ReviewRecord).where(*rev_conds))
+
+        ev_conds = [EventRecord.job_id == jid]
+        if retained_event_ids:
+            ev_conds.append(~EventRecord.id.in_(retained_event_ids))
+        for ev_row in db.scalars(select(EventRecord).where(*ev_conds)).all():
+            db.delete(ev_row)
+
+        det_conds = [Detection.job_id == jid]
+        if retained_det_ids:
+            det_conds.append(~Detection.id.in_(retained_det_ids))
+        for det_row in db.scalars(select(Detection).where(*det_conds)).all():
+            db.delete(det_row)
+
+        tr_conds = [ObjectTrack.job_id == jid]
+        if retained_track_ids:
+            tr_conds.append(~ObjectTrack.id.in_(retained_track_ids))
+        for tr_row in db.scalars(select(ObjectTrack).where(*tr_conds)).all():
+            db.delete(tr_row)
+
+        db.flush()
+
+        safe_to_unlink: list[tuple[str, str]] = []
+        for domain, rel_key in dict.fromkeys(candidate_disk_keys):
+            still_ref = db.scalar(
+                select(EvidenceAsset.id)
+                .where(
+                    EvidenceAsset.storage_domain == domain,
+                    EvidenceAsset.storage_key == rel_key,
+                )
+                .limit(1)
+            )
+            if still_ref is None:
+                safe_to_unlink.append((domain, rel_key))
+        return safe_to_unlink
+
     def delete_job(
         self,
         job_id: str,
         owner_id: str,
     ) -> bool:
+        evidence_keys_to_unlink: list[tuple[str, str]] = []
         with self._session_factory() as db:
             record = db.get(VideoAnalysisJob, job_id)
             if record is None or str(record.user_id) != str(owner_id):
@@ -1207,6 +1545,7 @@ class AnalysisManager:
 
             job = self._job_from_record(record)
             source_path = str(record.video_path)
+            evidence_keys_to_unlink = self._cleanup_job_derived_records(db, record)
             db.delete(record)
             db.flush()
 
@@ -1227,9 +1566,11 @@ class AnalysisManager:
             self._recompute_queue_positions_locked()
 
         self._remove_job_files(job, remove_source=not another_job_uses_source)
+        self._unlink_managed_evidence_keys(evidence_keys_to_unlink)
         return True
 
     def delete_for_user(self, owner_id: str) -> int:
+        evidence_keys_to_unlink: list[tuple[str, str]] = []
         with self._session_factory() as db:
             records = list(
                 db.scalars(
@@ -1245,6 +1586,7 @@ class AnalysisManager:
             jobs = [self._job_from_record(r) for r in records]
             source_paths = {str(r.video_path) for r in records}
             for r in records:
+                evidence_keys_to_unlink.extend(self._cleanup_job_derived_records(db, r))
                 db.delete(r)
             db.flush()
 
@@ -1268,6 +1610,7 @@ class AnalysisManager:
                 job,
                 remove_source=str(job.path) not in remaining_paths,
             )
+        self._unlink_managed_evidence_keys(evidence_keys_to_unlink)
         return len(jobs)
 
     # ------------------------------------------------------------------
@@ -1295,13 +1638,32 @@ class AnalysisManager:
             job.frame_sequence += 1
             job.preview_condition.notify_all()
 
-    def stream_preview(self, job: AnalysisJob):
+    def stream_preview(
+        self,
+        job: AnalysisJob,
+        *,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        token_version: int | None = None,
+        session_factory=None,
+    ):
+        from app.services.auth_sessions import is_live_principal_active
+        from app.services.live_revocation import live_connection_registry
+
         last_sequence = 0
         condition = job.preview_condition
+        stream_handle = live_connection_registry.register_stream(
+            user_id=user_id,
+            session_id=session_id,
+            wake_condition=condition,
+        )
         with condition:
             job.preview_subscribers += 1
+        last_check = time.monotonic()
         try:
-            while True:
+            while not stream_handle.is_cancelled:
+                heartbeat = max(0.05, float(settings.live_session_heartbeat_seconds))
+                wait_slice = min(15.0, heartbeat)
                 jpeg: bytes | None = None
                 sequence = last_sequence
                 with condition:
@@ -1309,14 +1671,31 @@ class AnalysisManager:
                         lambda: (
                             job.frame_sequence > last_sequence
                             or is_terminal_status(job.state)
+                            or stream_handle.is_cancelled
                         ),
-                        timeout=15.0,
+                        timeout=wait_slice,
                     )
+                    if stream_handle.is_cancelled:
+                        return
                     if job.frame_sequence > last_sequence:
                         jpeg = job.latest_preview_jpeg
                         sequence = job.frame_sequence
                     elif is_terminal_status(job.state):
                         return
+
+                if user_id and token_version is not None and session_factory is not None:
+                    now_m = time.monotonic()
+                    if (now_m - last_check) >= heartbeat:
+                        last_check = now_m
+                        with session_factory() as check_db:
+                            if not is_live_principal_active(
+                                check_db,
+                                user_id=user_id,
+                                session_id=session_id,
+                                token_version=token_version,
+                            ):
+                                return
+
                 if jpeg is None:
                     if is_terminal_status(job.state):
                         return
@@ -1331,6 +1710,7 @@ class AnalysisManager:
                     + b"\r\n"
                 )
         finally:
+            live_connection_registry.unregister_stream(stream_handle)
             with condition:
                 job.preview_subscribers = max(0, job.preview_subscribers - 1)
                 condition.notify_all()
@@ -1341,6 +1721,8 @@ class AnalysisManager:
 
     def recover_pending(self) -> int:
         """Safely recover interrupted or queued jobs in FIFO creation order on startup."""
+        with self._queue_cond:
+            self._closed = False
         try:
             with self._session_factory() as db:
                 records = list(
@@ -1544,6 +1926,32 @@ class AnalysisManager:
                     logger.exception("Periodic checkpoint persist failed for job %s", job.id)
                 last_db_checkpoint = now
 
+        # Resolve effective F11 Vehicle Intelligence configuration (per-job override -> DB setting -> config default)
+        from app.core.ai_containment import resolve_effective_make_model_enabled
+
+        vi_effective: dict[str, Any] = {
+            "enabled": settings.vehicle_intelligence_enabled,
+            "anpr_enabled": settings.vehicle_anpr_enabled,
+            "ocr_model": settings.vehicle_ocr_model,
+            "attributes_enabled": settings.vehicle_attributes_enabled,
+            "make_model_enabled": resolve_effective_make_model_enabled(settings.vehicle_make_model_enabled),
+        }
+        try:
+            with self._session_factory() as db:
+                from app.database.models import AppSetting
+
+                vi_row = db.get(AppSetting, "vehicle_intelligence")
+                if vi_row and isinstance(vi_row.value, dict):
+                    vi_effective.update(vi_row.value)
+        except Exception:
+            pass
+        if isinstance(inf_cfg.get("vehicle_intelligence"), dict):
+            vi_effective.update(inf_cfg["vehicle_intelligence"])
+        # Phase 0 AI-001 containment: hard-gate VehicleDINO off unless explicitly enabled via env policy.
+        vi_effective["make_model_enabled"] = resolve_effective_make_model_enabled(
+            vi_effective.get("make_model_enabled")
+        )
+
         req = EngineRunRequest(
             job_id=job.id,
             source_filename=job.source_filename,
@@ -1558,10 +1966,13 @@ class AnalysisManager:
             is_manager_closed=lambda: self._closed,
             on_frame_preview=lambda frame: self._publish_preview(job, frame),
             on_progress=_on_progress,
+            vehicle_intelligence_config=vi_effective,
         )
 
+        vehicle_consensus_results: list[Any] = []
         try:
             outcome = self._engine.run_job(req)
+            vehicle_consensus_results = list(outcome.get("vehicle_sightings_consensus") or [])
             status = outcome["status"]
             job.processed_frames = int(outcome.get("processed_frames", job.processed_frames))
             job.total_frames = int(outcome.get("total_frames", job.total_frames))
@@ -1615,6 +2026,73 @@ class AnalysisManager:
                 self._persist(job)
             except Exception:
                 logger.exception("Could not persist terminal job state for %s", job.id)
+
+            if job.canonical_status == "COMPLETED":
+                try:
+                    with self._db_lock, self._session_factory() as db:
+                        rec = db.get(VideoAnalysisJob, job.id)
+                        if rec is not None:
+                            ingest_completed_video_analysis_job(db, rec)
+                            if vehicle_consensus_results:
+                                from app.database.models import ObjectTrack
+                                from app.services.vehicles.service import persist_track_vehicle_sighting
+
+                                job_tracks = {
+                                    str(t.tracker_track_id): t.id
+                                    for t in db.scalars(
+                                        select(ObjectTrack).where(ObjectTrack.job_id == rec.id)
+                                    ).all()
+                                    if t.tracker_track_id
+                                }
+                                try:
+                                    with db.begin_nested():
+                                        for cons in vehicle_consensus_results:
+                                            persist_track_vehicle_sighting(
+                                                db,
+                                                cons,
+                                                source_scope_key=f"job:{rec.id}:track:{cons.local_track_key}",
+                                                site_id=rec.site_id,
+                                                area_id=rec.area_id,
+                                                site_zone_id=rec.site_zone_id,
+                                                camera_inventory_id=rec.camera_inventory_id,
+                                                camera_id=rec.camera_id,
+                                                camera_name=rec.source_filename,
+                                                source_id=rec.source_id,
+                                                job_id=rec.id,
+                                                track_id=job_tracks.get(str(cons.local_track_key)),
+                                                timestamp_quality="PTS_DERIVED",
+                                                created_by_id=str(rec.user_id) if rec.user_id else None,
+                                                commit=False,
+                                            )
+                                except Exception:
+                                    logger.exception(
+                                        "F11 vehicle sighting persistence failed for job %s (SAVEPOINT rolled back; F02 preserved)",
+                                        job.id,
+                                    )
+                            db.commit()
+                            job.source_id = rec.source_id
+                            job.model_provenance = dict(rec.model_provenance or {})
+                            job.f02_ingested_at = format_datetime(rec.f02_ingested_at)
+                            job.f02_ingest_status = rec.f02_ingest_status
+                            job.f02_ingest_error = rec.f02_ingest_error
+                            job.f05_evaluation_status = rec.f05_evaluation_status
+                            job.f05_evaluation_error = rec.f05_evaluation_error
+                except Exception as exc:
+                    from app.services.connectivity.security import redact_secrets
+
+                    err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
+                    logger.exception("F02 observation ingestion failed for job %s", job.id)
+                    job.f02_ingest_status = "FAILED"
+                    job.f02_ingest_error = err_msg
+                    try:
+                        with self._db_lock, self._session_factory() as err_db:
+                            failed_rec = err_db.get(VideoAnalysisJob, job.id)
+                            if failed_rec is not None:
+                                failed_rec.f02_ingest_status = "FAILED"
+                                failed_rec.f02_ingest_error = err_msg
+                                err_db.commit()
+                    except Exception:
+                        logger.exception("Could not persist F02 FAILED ingestion status for job %s", job.id)
 
     # ------------------------------------------------------------------
     # Shutdown

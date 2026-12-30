@@ -19,6 +19,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
 )
 from fastapi.responses import (
@@ -32,11 +33,31 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import current_user
 from app.api.routes.models import model_dict
+from app.core.ai_containment import (
+    assert_vehicledino_allowed_if_requested,
+    build_ai_containment_summary,
+    resolve_effective_make_model_enabled,
+)
 from app.core.config import settings
+from app.core.http_safety import build_content_disposition
 from app.core.permissions import require_permission
-from app.core.security import read_access_token
-from app.database.models import ModelConfig, User
-from app.database.session import get_db
+from app.services.ai.offline_env import validate_vehicle_ocr_model
+from app.services.auth_sessions import authenticate_live_principal, authenticate_media_request
+from app.database.models import Event, EvidenceAsset, MediaSource, ReviewRecord, ModelConfig, User, VideoAnalysisJob
+from app.database.session import SessionLocal, get_db
+from app.services.observations.service import (
+    ReviewAction,
+    ReviewTargetType,
+    append_human_review,
+    ingest_completed_video_analysis_job,
+    query_events_enriched,
+    query_tracks,
+    serialize_evidence_asset,
+    serialize_media_source,
+    serialize_review_record,
+    validate_f01_context,
+)
+from app.services.ai.model_integrity import PICKLE_SUFFIXES
 from app.services.ai.onnx_worker import sha256_file
 from app.services.analysis.dataset_import import (
     DatasetImportError,
@@ -46,6 +67,15 @@ from app.services.analysis.dataset_import import (
     resolve_catalogue_selection,
 )
 from app.services.analysis.engine import EngineModelSpec
+from app.services.analysis.wall_query import (
+    AnalysisWallQueryRequest,
+    query_analysis_wall_videos,
+)
+from app.services.analysis.contextual_feed import build_contextual_video_feed
+from app.services.analysis.thumbnails import (
+    extract_video_opening_thumbnail,
+    pick_job_video_for_thumbnail,
+)
 from app.services.analysis.jobs import (
     AnalysisJob,
     analysis_manager,
@@ -84,6 +114,11 @@ class DatasetImportRequest(BaseModel):
     sampling_fps: float | None = None
     confidence: float | None = Field(default=None, ge=0.01, le=1.0)
     batch_name: str | None = Field(default=None, max_length=200)
+    site_id: str | None = None
+    area_id: str | None = None
+    site_zone_id: str | None = None
+    camera_inventory_id: str | None = None
+    camera_id: str | None = None
     auto_start: bool = True
 
 
@@ -141,6 +176,36 @@ def job_dict(
         if isinstance(item, dict)
     )
 
+    def _safe_media_ref(raw_path: str | None) -> str | None:
+        """Convert absolute host paths into storage-relative keys or basenames (SEC-016)."""
+        if not raw_path:
+            return None
+        p = Path(str(raw_path))
+        try:
+            storage_root = settings.storage_dir.expanduser().resolve()
+            resolved = p.expanduser().resolve()
+            if resolved != storage_root and storage_root in resolved.parents:
+                return resolved.relative_to(storage_root).as_posix()
+        except Exception:
+            pass
+        return p.name
+
+    def _sanitize_cfg(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                if k in {"weights_path", "model_path", "original_video_path", "effective_processing_path", "video_path", "python_executable"}:
+                    if isinstance(v, str) and v:
+                        out[f"{k}_name"] = Path(v).name
+                    continue
+                out[k] = _sanitize_cfg(v)
+            return out
+        if isinstance(obj, list):
+            return [_sanitize_cfg(item) for item in obj]
+        return obj
+
+    sanitized_inf_cfg = _sanitize_cfg(dict(job.inference_config or {}))
+
     data: dict[str, Any] = {
         "id": job.id,
         "batch_id": job.batch_id,
@@ -160,8 +225,8 @@ def job_dict(
         "source_file": job.source_filename,
         "source_filename": job.source_filename,
         "original_filename": job.source_filename,
-        "original_video_path": job.original_video_path or job.path,
-        "effective_processing_path": job.effective_processing_path or job.path,
+        "original_video_path": _safe_media_ref(job.original_video_path or job.path),
+        "effective_processing_path": _safe_media_ref(job.effective_processing_path or job.path),
         "original_sha256": job.original_sha256,
         "is_normalized_processing_copy": (
             bool(job.original_video_path and job.effective_processing_path)
@@ -170,18 +235,18 @@ def job_dict(
         "source_video_url": f"/api/analysis/{job.id}/source-video",
         "model_id": job.model_id,
         "model_ids": list(
-            (job.inference_config or {}).get("model_ids")
+            sanitized_inf_cfg.get("model_ids")
             or ([job.model_id] if job.model_id else [])
         ),
-        "selected_models": list((job.inference_config or {}).get("selected_models") or []),
-        "multi_model": bool((job.inference_config or {}).get("multi_model", False)),
+        "selected_models": list(sanitized_inf_cfg.get("selected_models") or []),
+        "multi_model": bool(sanitized_inf_cfg.get("multi_model", False)),
         "model_name": job.model_name or Path(job.model_path).name,
         "model_role": job.model_role,
         "model_format": job.model_format,
         "model_sha256": job.model_sha256,
         "confidence": job.confidence,
         "sampling_fps": job.sampling_fps,
-        "inference_config": dict(job.inference_config or {}),
+        "inference_config": sanitized_inf_cfg,
         "video_duration_s": job.video_duration_s,
         "source_fps": job.source_fps,
         "resolution_width": job.resolution_width,
@@ -201,6 +266,18 @@ def job_dict(
         "human_review": dict(job.human_review or {}),
         "runtime_stats": dict(job.runtime_stats or {}),
         "hidden_from_queue": job.hidden_from_queue,
+        "source_id": job.source_id,
+        "site_id": job.site_id,
+        "area_id": job.area_id,
+        "site_zone_id": job.site_zone_id,
+        "camera_inventory_id": job.camera_inventory_id,
+        "camera_id": job.camera_id,
+        "model_provenance": dict(job.model_provenance or {}),
+        "f02_ingested_at": job.f02_ingested_at,
+        "f02_ingest_status": job.f02_ingest_status,
+        "f02_ingest_error": job.f02_ingest_error,
+        "f05_evaluation_status": job.f05_evaluation_status,
+        "f05_evaluation_error": job.f05_evaluation_error,
         "result_summary": {
             "frames_with_detections": frames_with_dets,
             "analyzed_frames_count": job.analyzed_frames_count or len(job.results or []),
@@ -274,6 +351,13 @@ def _resolve_selected_model_spec(
 
     sha = model.sha256
     if not sha:
+        if weights_path.suffix.lower() in PICKLE_SUFFIXES and not settings.allow_unsafe_pytorch_pickle:
+            # SEC-005: never trust-on-first-use a pickle artefact; it must carry a digest pinned at registration.
+            raise HTTPException(
+                409,
+                f"Model '{model.name}' has no pinned SHA-256 and is a pickle-based PyTorch artefact; "
+                "re-register it with an expected_sha256 before running analysis.",
+            )
         sha = sha256_file(weights_path)
 
     conf = float(confidence_override) if confidence_override is not None else float(model.confidence)
@@ -371,8 +455,12 @@ def _resolve_selected_model_specs(
     ]
 
 
-def _normalize_sampling_fps(raw: float | None) -> float | None:
+def _normalize_sampling_fps(raw: float | None, db: Session | None = None) -> float | None:
     if raw is None:
+        if db is not None:
+            from app.services.system_settings import resolve_inference_settings
+
+            return float(resolve_inference_settings(db).analysis_default_sampling_fps)
         return float(settings.analysis_default_sampling_fps)
     val = float(raw)
     if val <= 0.0:
@@ -389,21 +477,15 @@ def get_owned_job(job_id: str, user: User) -> AnalysisJob:
     return job
 
 
-def _token_owner_id(token: str, db: Session) -> str:
-    if not token:
-        raise HTTPException(status_code=401, detail="Authentication token is required")
-    owner_id = read_access_token(token)
-    if not owner_id:
-        raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
-    user = db.get(User, owner_id)
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
-    return owner_id
-
-
-def get_stream_job(job_id: str, token: str, db: Session) -> AnalysisJob:
-    owner_id = _token_owner_id(token, db)
-    job = analysis_manager.get(job_id, owner_id=owner_id)
+def get_stream_job(job_id: str, request: Request, ticket: str, db: Session) -> AnalysisJob:
+    user = authenticate_media_request(
+        request,
+        db,
+        resource_type="analysis_media",
+        resource_id=job_id,
+        ticket=ticket,
+    )
+    job = analysis_manager.get(job_id, owner_id=str(user.id))
     if job is None:
         raise HTTPException(status_code=404, detail="Analysis job not found")
     return job
@@ -473,16 +555,21 @@ async def _stream_and_validate_single_upload(
 @router.get("/config")
 def get_analysis_platform_config(
     db: Session = Depends(get_db),
-    _: User = Depends(current_user),
+    user: User = Depends(current_user),
 ) -> dict[str, Any]:
     ds_root = settings.phase5f_dataset_dir.expanduser().resolve()
     ds_available = (ds_root / "reports" / "final_video_compatibility.csv").is_file()
+    include_paths = str(user.role or "").lower() == "admin"
     models = [
-        model_dict(m)
+        model_dict(m, include_host_paths=include_paths)
         for m in db.scalars(select(ModelConfig).order_by(ModelConfig.created_at.asc())).all()
     ]
+    from app.services.system_settings import resolve_inference_settings
+
+    eff_inf = resolve_inference_settings(db)
     return {
-        "default_sampling_fps": settings.analysis_default_sampling_fps,
+        "default_sampling_fps": eff_inf.analysis_default_sampling_fps,
+        "default_confidence_threshold": eff_inf.confidence_threshold,
         "sampling_presets": [
             {"value": 0.5, "label": "0.5 FPS (Every 2.0s)"},
             {"value": 1.0, "label": "1 FPS (Every 1.0s)"},
@@ -498,8 +585,9 @@ def get_analysis_platform_config(
         "max_batch_videos": settings.max_batch_videos,
         "allowed_extensions": sorted(settings.allowed_video_extension_set),
         "phase5f_dataset_available": ds_available,
-        "phase5f_dataset_root": str(ds_root) if ds_available else None,
+        "phase5f_dataset_root": str(ds_root) if (ds_available and include_paths) else None,
         "models": models,
+        "ai_provenance": build_ai_containment_summary(),
     }
 
 
@@ -509,7 +597,7 @@ def get_phase5f_dataset_catalogue(
     dataset_source: str = Query(default="", max_length=80),
     category: str = Query(default="", max_length=40),
     normalized_only: bool = Query(default=False),
-    _: User = Depends(current_user),
+    user: User = Depends(current_user),
 ) -> dict[str, Any]:
     """Return the validated 87-video Phase 5F dataset catalogue (strictly confined to dataset_root)."""
     try:
@@ -541,7 +629,7 @@ def get_phase5f_dataset_catalogue(
         videos = [v for v in videos if v["is_normalized"]]
 
     return {
-        "dataset_root": cat["dataset_root"],
+        "dataset_root": cat["dataset_root"] if user.role == "admin" else None,
         "total_catalogue_videos": cat["total_videos"],
         "normalized_videos_count": cat["normalized_videos_count"],
         "dataset_sources": cat["dataset_sources"],
@@ -577,7 +665,7 @@ async def import_phase5f_dataset_videos(
     model_spec = model_specs[0]
     batch_model_name = " + ".join(s.model_name for s in model_specs)
     batch_model_role = "+".join(dict.fromkeys(s.model_role for s in model_specs))
-    sampling_fps = _normalize_sampling_fps(payload.sampling_fps)
+    sampling_fps = _normalize_sampling_fps(payload.sampling_fps, db=db)
 
     try:
         entries = resolve_catalogue_selection(payload.selectors)
@@ -585,6 +673,20 @@ async def import_phase5f_dataset_videos(
         raise HTTPException(403, str(exc)) from exc
     except DatasetImportError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+    try:
+        f01_ctx = validate_f01_context(
+            db,
+            site_id=payload.site_id,
+            area_id=payload.area_id,
+            site_zone_id=payload.site_zone_id,
+            camera_inventory_id=payload.camera_inventory_id,
+            camera_id=payload.camera_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     batch_id = analysis_manager.create_batch(
         owner_id=str(user.id),
@@ -628,6 +730,11 @@ async def import_phase5f_dataset_videos(
                     "nb_frames": entry["frame_count"],
                     "codec_name": entry["processing_codec"],
                 },
+                site_id=f01_ctx["site_id"],
+                area_id=f01_ctx["area_id"],
+                site_zone_id=f01_ctx["site_zone_id"],
+                camera_inventory_id=f01_ctx["camera_inventory_id"],
+                camera_id=f01_ctx["camera_id"],
                 initial_state="QUEUED" if payload.auto_start else "PENDING",
                 auto_start=payload.auto_start,
             )
@@ -678,11 +785,28 @@ async def start_batch_analysis(
     sampling_fps: float | None = Form(default=None),
     confidence: float | None = Form(default=None),
     batch_name: str | None = Form(default=None),
+    site_id: str | None = Form(default=None),
+    area_id: str | None = Form(default=None),
+    site_zone_id: str | None = Form(default=None),
+    camera_inventory_id: str | None = Form(default=None),
+    camera_id: str | None = Form(default=None),
+    enable_vehicle_intelligence: bool | None = Form(default=None),
+    vehicle_ocr_model: str | None = Form(default=None),
+    enable_vehicle_attributes: bool | None = Form(default=None),
+    enable_vehicle_make_model: bool | None = Form(default=None),
     auto_start: bool = Form(default=True),
     db: Session = Depends(get_db),
     user: User = Depends(require_permission("analysis.manage")),
 ) -> dict[str, Any]:
     """Stream, validate, and enqueue multiple uploaded videos with per-file error isolation."""
+    try:
+        assert_vehicledino_allowed_if_requested(enable_vehicle_make_model)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    try:
+        vehicle_ocr_model = validate_vehicle_ocr_model(vehicle_ocr_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not files:
         raise HTTPException(400, "No video files were uploaded.")
     if len(files) > settings.max_batch_videos:
@@ -703,7 +827,21 @@ async def start_batch_analysis(
         confidence_override=confidence,
     )
     model_spec = model_specs[0]
-    eff_sampling = _normalize_sampling_fps(sampling_fps)
+    eff_sampling = _normalize_sampling_fps(sampling_fps, db=db)
+
+    try:
+        f01_ctx = validate_f01_context(
+            db,
+            site_id=site_id,
+            area_id=area_id,
+            site_zone_id=site_zone_id,
+            camera_inventory_id=camera_inventory_id,
+            camera_id=camera_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     sources_dir = (analysis_manager.managed_uploads_dir() / "sources").resolve()
     sources_dir.mkdir(parents=True, exist_ok=True)
@@ -752,6 +890,28 @@ async def start_batch_analysis(
                 source_type="upload",
                 original_sha256=validated["sha256"],
                 video_metadata=probe,
+                site_id=f01_ctx["site_id"],
+                area_id=f01_ctx["area_id"],
+                site_zone_id=f01_ctx["site_zone_id"],
+                camera_inventory_id=f01_ctx["camera_inventory_id"],
+                camera_id=f01_ctx["camera_id"],
+                vehicle_intelligence=(
+                    {
+                        k: v
+                        for k, v in {
+                            "enabled": enable_vehicle_intelligence,
+                            "ocr_model": vehicle_ocr_model,
+                            "attributes_enabled": enable_vehicle_attributes,
+                            "make_model_enabled": (
+                                resolve_effective_make_model_enabled(enable_vehicle_make_model)
+                                if enable_vehicle_make_model is not None
+                                else None
+                            ),
+                        }.items()
+                        if v is not None
+                    }
+                    or None
+                ),
                 initial_state="QUEUED" if auto_start else "PENDING",
                 auto_start=auto_start,
             )
@@ -797,6 +957,15 @@ async def start_analysis(
     model_ids: list[str] | None = Form(default=None),
     sampling_fps: float | None = Form(default=None),
     confidence: float | None = Form(default=None),
+    site_id: str | None = Form(default=None),
+    area_id: str | None = Form(default=None),
+    site_zone_id: str | None = Form(default=None),
+    camera_inventory_id: str | None = Form(default=None),
+    camera_id: str | None = Form(default=None),
+    enable_vehicle_intelligence: bool | None = Form(default=None),
+    vehicle_ocr_model: str | None = Form(default=None),
+    enable_vehicle_attributes: bool | None = Form(default=None),
+    enable_vehicle_make_model: bool | None = Form(default=None),
     q_model_id: str | None = Query(default=None, alias="model_id"),
     q_model_ids: list[str] | None = Query(default=None, alias="model_ids"),
     q_sampling_fps: float | None = Query(default=None, alias="sampling_fps"),
@@ -804,6 +973,14 @@ async def start_analysis(
     user: User = Depends(require_permission("analysis.manage")),
 ) -> dict[str, Any]:
     """Backward-compatible single-video upload & analysis enqueue endpoint."""
+    try:
+        assert_vehicledino_allowed_if_requested(enable_vehicle_make_model)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    try:
+        vehicle_ocr_model = validate_vehicle_ocr_model(vehicle_ocr_model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         require_media_tools()
     except MediaToolUnavailable as exc:
@@ -820,7 +997,7 @@ async def start_analysis(
         confidence_override=confidence,
     )
     model_spec = model_specs[0]
-    eff_sampling = _normalize_sampling_fps(chosen_sampling)
+    eff_sampling = _normalize_sampling_fps(chosen_sampling, db=db)
 
     sources_dir = (analysis_manager.managed_uploads_dir() / "sources").resolve()
     sources_dir.mkdir(parents=True, exist_ok=True)
@@ -846,6 +1023,22 @@ async def start_analysis(
         raise HTTPException(status_code=code, detail=msg) from exc
 
     stored_path: Path = validated["stored_path"]
+    try:
+        f01_ctx = validate_f01_context(
+            db,
+            site_id=site_id,
+            area_id=area_id,
+            site_zone_id=site_zone_id,
+            camera_inventory_id=camera_inventory_id,
+            camera_id=camera_id,
+        )
+    except LookupError as exc:
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(400, str(exc)) from exc
+
     job = analysis_manager.enqueue_job(
         owner_id=str(user.id),
         source_filename=validated["original_name"],
@@ -854,9 +1047,31 @@ async def start_analysis(
         model_spec=model_spec,
         model_specs=model_specs,
         sampling_fps=eff_sampling,
+        vehicle_intelligence=(
+            {
+                k: v
+                for k, v in {
+                    "enabled": enable_vehicle_intelligence,
+                    "ocr_model": vehicle_ocr_model,
+                    "attributes_enabled": enable_vehicle_attributes,
+                    "make_model_enabled": (
+                        resolve_effective_make_model_enabled(enable_vehicle_make_model)
+                        if enable_vehicle_make_model is not None
+                        else None
+                    ),
+                }.items()
+                if v is not None
+            }
+            or None
+        ),
         source_type="upload",
         original_sha256=validated["sha256"],
         video_metadata=validated["probe"],
+        site_id=f01_ctx["site_id"],
+        area_id=f01_ctx["area_id"],
+        site_zone_id=f01_ctx["site_zone_id"],
+        camera_inventory_id=f01_ctx["camera_inventory_id"],
+        camera_id=f01_ctx["camera_id"],
         auto_start=True,
     )
     return job_dict(job)
@@ -949,6 +1164,21 @@ def list_analysis(
     }
 
 
+@router.post("/wall/query")
+def query_analysis_wall(
+    payload: AnalysisWallQueryRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+) -> dict[str, Any]:
+    """Query completed analyzed videos for the Multi-Video Analysis Wall."""
+    try:
+        return query_analysis_wall_videos(db, payload, user)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.delete("/history")
 def delete_all_analysis_history(
     user: User = Depends(require_permission("analysis.manage")),
@@ -993,6 +1223,17 @@ def get_analysis(
 ) -> dict[str, Any]:
     job = get_owned_job(job_id, user)
     return job_dict(job, include_results=include_results)
+
+
+@router.get("/{job_id}/contextual-feed")
+def get_analysis_contextual_feed(
+    job_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+) -> dict[str, Any]:
+    """Return human-readable, time-synchronized contextual overlay items from JSON/JSONL analysis artifacts."""
+    job = get_owned_job(job_id, user)
+    return build_contextual_video_feed(db, job, user)
 
 
 @router.get("/{job_id}/results")
@@ -1156,6 +1397,7 @@ def get_job_human_review(
 def save_job_human_review(
     job_id: str,
     payload: HumanReviewUpdateRequest,
+    db: Session = Depends(get_db),
     user: User = Depends(require_permission("analysis.manage")),
 ) -> dict[str, Any]:
     job = get_owned_job(job_id, user)
@@ -1196,10 +1438,155 @@ def save_job_human_review(
         owner_id=str(user.id),
         review_data=review_record,
     )
+
+    # Also append immutable F02 ReviewRecord(s) + AuditLog while keeping model predictions untouched
+    db_job = db.get(VideoAnalysisJob, job.id)
+    if db_job is not None:
+        job_action = (
+            ReviewAction.CONFIRM.value
+            if payload.review_status == "HUMAN_VERIFIED"
+            else (
+                ReviewAction.MARK_UNCERTAIN.value
+                if payload.review_status == "UNCERTAIN"
+                else ReviewAction.ADD_NOTE.value
+            )
+        )
+        append_human_review(
+            db,
+            reviewer=user,
+            target_type=ReviewTargetType.JOB.value,
+            target_id=job.id,
+            action=job_action,
+            new_state={
+                "video_classification": payload.video_classification,
+                "review_status": payload.review_status,
+                "timestamps_verified": bool(payload.timestamps_verified),
+                "events_count": len(normalized_events),
+            },
+            notes=payload.notes,
+        )
+        for hev in normalized_events:
+            src_prop_id = hev.get("source_proposed_event_id")
+            if not src_prop_id:
+                continue
+            cand_ev = db.scalar(
+                select(Event).where(
+                    Event.idempotency_key == f"event:job:{job.id}:{src_prop_id}"
+                )
+            )
+            if cand_ev is not None:
+                ev_act = (
+                    ReviewAction.CONFIRM.value
+                    if hev["review_status"] == "HUMAN_VERIFIED"
+                    else (
+                        ReviewAction.REJECT.value
+                        if hev["review_status"] == "REJECTED"
+                        else ReviewAction.MARK_UNCERTAIN.value
+                    )
+                )
+                try:
+                    append_human_review(
+                        db,
+                        reviewer=user,
+                        target_type=ReviewTargetType.EVENT.value,
+                        target_id=cand_ev.id,
+                        action=ev_act,
+                        new_state={
+                            "class_name": hev["class_name"],
+                            "start_seconds": hev["start_seconds"],
+                            "end_seconds": hev["end_seconds"],
+                        },
+                        notes=hev.get("notes") or payload.notes,
+                    )
+                except ValueError:
+                    pass
+        db.commit()
+
     return {
         "job_id": updated.id,
         "human_verified_annotations": dict(updated.human_review),
         "model_predictions_untouched": True,
+    }
+
+
+@router.get("/{job_id}/observations")
+def get_job_f02_observations(
+    job_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+) -> dict[str, Any]:
+    """Return unified F02 source, model provenance, candidate events, tracks, evidence, and append-only reviews."""
+    job = get_owned_job(job_id, user)
+    db_job = db.get(VideoAnalysisJob, job.id)
+    if db_job is not None and is_terminal_status(job.state) and job.canonical_status == "COMPLETED" and db_job.f02_ingested_at is None:
+        try:
+            ingest_completed_video_analysis_job(db, db_job)
+            db.commit()
+            db.refresh(db_job)
+            job.source_id = db_job.source_id
+            job.model_provenance = dict(db_job.model_provenance or {})
+            job.f02_ingested_at = db_job.f02_ingested_at.isoformat() if db_job.f02_ingested_at else None
+            job.f02_ingest_status = db_job.f02_ingest_status
+            job.f02_ingest_error = db_job.f02_ingest_error
+            job.f05_evaluation_status = db_job.f05_evaluation_status
+            job.f05_evaluation_error = db_job.f05_evaluation_error
+        except Exception as exc:
+            from app.services.connectivity.security import redact_secrets
+
+            db.rollback()
+            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
+            logger.exception("Lazy F02 backfill failed for job %s", job.id)
+            db_job = db.get(VideoAnalysisJob, job.id)
+            if db_job is not None:
+                db_job.f02_ingest_status = "FAILED"
+                db_job.f02_ingest_error = err_msg
+                db.commit()
+                db.refresh(db_job)
+            job.f02_ingest_status = "FAILED"
+            job.f02_ingest_error = err_msg
+
+    src_row = db.get(MediaSource, db_job.source_id) if (db_job and db_job.source_id) else None
+    ev_res = query_events_enriched(db, job_id=job.id, limit=100, offset=0)
+    tr_res = query_tracks(db, job_id=job.id, limit=100, offset=0)
+    evd_rows = list(
+        db.scalars(
+            select(EvidenceAsset)
+            .where(EvidenceAsset.job_id == job.id)
+            .order_by(EvidenceAsset.is_original.desc(), EvidenceAsset.created_at.asc())
+        ).all()
+    )
+    rev_rows = list(
+        db.scalars(
+            select(ReviewRecord)
+            .where(ReviewRecord.job_id == job.id)
+            .order_by(ReviewRecord.created_at.desc())
+            .limit(100)
+        ).all()
+    )
+    user_ids = {r.reviewer_id for r in rev_rows if r.reviewer_id}
+    users = (
+        {u.id: u for u in db.scalars(select(User).where(User.id.in_(user_ids))).all()}
+        if user_ids
+        else {}
+    )
+    return {
+        "job_id": job.id,
+        "f02_ingested_at": db_job.f02_ingested_at.isoformat() if (db_job and db_job.f02_ingested_at) else None,
+        "f02_ingest_status": db_job.f02_ingest_status if db_job else job.f02_ingest_status,
+        "f02_ingest_error": db_job.f02_ingest_error if db_job else job.f02_ingest_error,
+        "f05_evaluation_status": db_job.f05_evaluation_status if db_job else job.f05_evaluation_status,
+        "f05_evaluation_error": db_job.f05_evaluation_error if db_job else job.f05_evaluation_error,
+        "source": serialize_media_source(src_row) if src_row else None,
+        "model_provenance": dict((db_job.model_provenance if db_job else job.model_provenance) or {}),
+        "events": ev_res["items"],
+        "events_total": ev_res["total"],
+        "tracks": tr_res["items"],
+        "tracks_total": tr_res["total"],
+        "evidence_assets": [serialize_evidence_asset(a) for a in evd_rows],
+        "reviews": [
+            serialize_review_record(r, reviewer_user=users.get(r.reviewer_id or ""))
+            for r in rev_rows
+        ],
     }
 
 
@@ -1210,12 +1597,29 @@ def save_job_human_review(
 @router.get("/{job_id}/stream")
 def stream_analysis_preview(
     job_id: str,
-    token: str = Query(default=""),
+    request: Request,
+    ticket: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
-    job = get_stream_job(job_id, token, db)
+    principal = authenticate_live_principal(
+        request,
+        db,
+        resource_type="analysis_media",
+        resource_id=job_id,
+        ticket=ticket,
+    )
+    job = analysis_manager.get(job_id, owner_id=principal.user_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Analysis job not found")
+    session_factory = getattr(request.app.state, "security_log_session_factory", SessionLocal)
     return StreamingResponse(
-        analysis_manager.stream_preview(job),
+        analysis_manager.stream_preview(
+            job,
+            user_id=principal.user_id,
+            session_id=principal.session_id,
+            token_version=principal.token_version,
+            session_factory=session_factory,
+        ),
         media_type="multipart/x-mixed-replace; boundary=frame",
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -1228,12 +1632,13 @@ def stream_analysis_preview(
 @router.get("/{job_id}/source-video")
 def get_source_video(
     job_id: str,
-    token: str = Query(default=""),
+    request: Request,
+    ticket: str = Query(default=""),
     download_raw: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
     """Serve the unmodified original video (or PTS-exact H.264 browser stream for non-HTML5 containers)."""
-    job = get_stream_job(job_id, token, db)
+    job = get_stream_job(job_id, request, ticket, db)
     source_path = Path(job.original_video_path or job.path).expanduser().resolve()
 
     if not source_path.is_file():
@@ -1250,12 +1655,13 @@ def get_source_video(
         )
 
     if download_raw:
-        safe_orig = Path(job.source_filename).name.replace('"', "_")
         return FileResponse(
             path=source_path,
             media_type="application/octet-stream",
             headers={
-                "Content-Disposition": f'attachment; filename="{safe_orig}"',
+                "Content-Disposition": build_content_disposition(
+                    "attachment", job.source_filename, fallback="source-video.mp4"
+                ),
                 "Cache-Control": "private, no-store",
             },
         )
@@ -1270,13 +1676,14 @@ def get_source_video(
     source_stem = Path(job.source_filename).stem or "original-video"
     ext = playable_path.suffix.lower() or ".mp4"
     mime = "video/webm" if ext == ".webm" else "video/mp4"
-    safe_name = f"{source_stem}{ext}".replace('"', "_")
 
     return FileResponse(
         path=playable_path,
         media_type=mime,
         headers={
-            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Content-Disposition": build_content_disposition(
+                "inline", f"{source_stem}{ext}", fallback=f"original-video{ext}"
+            ),
             "Cache-Control": "private, no-store",
         },
     )
@@ -1285,11 +1692,12 @@ def get_source_video(
 @router.get("/{job_id}/annotated-video")
 def get_annotated_video(
     job_id: str,
-    token: str = Query(default=""),
+    request: Request,
+    ticket: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
     """Return the complete AI-analyzed H.264 MP4 artifact."""
-    job = get_stream_job(job_id, token, db)
+    job = get_stream_job(job_id, request, ticket, db)
 
     if not is_terminal_status(job.state):
         raise HTTPException(
@@ -1306,14 +1714,66 @@ def get_annotated_video(
         raise HTTPException(status_code=404, detail=detail)
 
     download_name = Path(job.source_filename).stem or "vimas-analysis"
-    safe_filename = f"{download_name}-annotated.mp4".replace('"', "_")
 
     return FileResponse(
         path=output_path,
         media_type="video/mp4",
         headers={
-            "Content-Disposition": f'inline; filename="{safe_filename}"',
+            "Content-Disposition": build_content_disposition(
+                "inline", f"{download_name}-annotated.mp4", fallback="vimas-analysis-annotated.mp4"
+            ),
             "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get("/{job_id}/thumbnail")
+def get_analysis_thumbnail(
+    job_id: str,
+    request: Request,
+    variant: Literal["source", "annotated"] = Query(default="source"),
+    ticket: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    """Return a cached JPEG thumbnail extracted from the video's representative opening frame."""
+    job = get_stream_job(job_id, request, ticket, db)
+
+    storage_root = settings.storage_dir.expanduser().resolve()
+
+    def _approved(candidate: Path | None) -> Path | None:
+        if candidate is None:
+            return None
+        resolved = candidate.expanduser().resolve()
+        if not resolved.is_file():
+            return None
+        in_storage = resolved != storage_root and storage_root in resolved.parents
+        in_dataset = is_contained_in_dataset_root(resolved)
+        return resolved if (in_storage or in_dataset) else None
+
+    original_raw = Path(job.original_video_path or job.path) if (job.original_video_path or job.path) else None
+    output_raw = analysis_manager.output_video_path(job)
+
+    video_path = pick_job_video_for_thumbnail(
+        original_path=_approved(original_raw),
+        output_path=_approved(output_raw),
+        variant=variant,
+    )
+    if video_path is None:
+        raise HTTPException(status_code=404, detail="No playable video file is available for thumbnail extraction.")
+
+    cache_dir = (storage_root / "analysis" / "thumbnails").resolve()
+    cache_path = cache_dir / f"{job.id}_{variant}.jpg"
+    try:
+        thumb_path = extract_video_opening_thumbnail(video_path, cache_path, max_width=480, quality=82)
+    except (FileNotFoundError, RuntimeError) as exc:
+        logger.warning("Thumbnail generation failed for job %s: %s", job_id, exc)
+        raise HTTPException(status_code=404, detail="Could not extract a representative frame from this video.") from exc
+
+    return FileResponse(
+        path=thumb_path,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "private, max-age=86400",
         },
     )
 
@@ -1367,7 +1827,10 @@ def export_analysis(
     return JSONResponse(
         content=payload,
         headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Content-Disposition": build_content_disposition(
+                "attachment", filename, fallback="vimas-analysis.json"
+            ),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -1389,6 +1852,9 @@ def export_analysis_phase5f(
     return JSONResponse(
         content=payload,
         headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Content-Disposition": build_content_disposition(
+                "attachment", filename, fallback="vimas-phase5f.json"
+            ),
+            "Cache-Control": "private, no-store",
         },
     )

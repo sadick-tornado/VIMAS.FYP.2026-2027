@@ -20,11 +20,16 @@ import {
   Eye,
   FileJson,
   FileVideo,
+  Film,
+  FileSpreadsheet,
   Flame,
   FolderOpen,
   Layers,
+  LayoutGrid,
+  ListFilter,
   LoaderCircle,
   Maximize2,
+  MessageSquareText,
   Minus,
   Move,
   Pause,
@@ -38,6 +43,7 @@ import {
   Square,
   Trash2,
   Upload,
+  UploadCloud,
   Volume2,
   VolumeX,
   X,
@@ -48,27 +54,42 @@ import {
 import {
   api,
   asList,
+  type AiContainmentSummary,
   type Analysis,
   type AnalysisDetection,
   type AnalysisFrameResult,
   type BatchUploadFileResult,
+  type ContextualFeedResponse,
   type DatasetCatalogueResponse,
   type DatasetVideoItem,
   type HumanReviewAnnotation,
   type HumanReviewEvent,
+  type JobObservationsResponse,
   type Model,
   type ProposedTemporalEvent,
   type QueueSnapshotResponse,
+  type User,
   type VideoClassification,
 } from '../services/api';
+import AnalysisVideoWall from './AnalysisVideoWall';
+import type { AnalysisWallHandoff } from '../services/analysisWallLayout';
+import { ContextualVideoOverlay } from '../components/ContextualVideoOverlay';
+import {
+  loadContextualOverlayEnabled,
+  persistContextualOverlayEnabled,
+} from '../services/contextualOverlay';
 import {
   EmptyState,
   LoadingIndicator,
   Modal,
   Notice,
-  PageTitle,
+  SecondaryHeader,
   StatusBadge,
 } from '../components/ui';
+import { TechnicalDetails, useUiMode } from '../components/Disclosure';
+import { AiProvenanceBanner } from '../components/AiProvenanceBanner';
+import { useConfirm } from '../components/ConfirmDialog';
+import { playAudioCue } from '../services/audioFeedback';
 
 const ACTIVE_QUEUE_STATUSES = new Set([
   'PENDING',
@@ -200,7 +221,46 @@ function triggerJsonDownload(payload: unknown, filename: string): void {
   URL.revokeObjectURL(url);
 }
 
-export default function VideoAnalysis() {
+function formatShortDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.round(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins === 0) return `${secs}s`;
+  return `${mins}m ${secs}s`;
+}
+
+function formatProgressTiming(
+  startedAtMs: number | null,
+  progressPct: number,
+  nowMs: number,
+): { elapsed: string; remaining: string | null } | null {
+  if (!startedAtMs || !Number.isFinite(startedAtMs)) return null;
+  const elapsedSec = Math.max(0, (nowMs - startedAtMs) / 1000);
+  const elapsed = formatShortDuration(elapsedSec);
+  if (progressPct >= 3 && progressPct < 100 && elapsedSec >= 1) {
+    const remainingSec = (elapsedSec * (100 - progressPct)) / progressPct;
+    return { elapsed, remaining: `~${formatShortDuration(remainingSec)}` };
+  }
+  return { elapsed, remaining: null };
+}
+
+export default function VideoAnalysis({
+  user,
+  pendingWallHandoff,
+  onConsumedWallHandoff,
+  wallFullscreen = false,
+  onToggleWallFullscreen,
+  onActiveTabChange,
+}: {
+  user?: User | null;
+  pendingWallHandoff?: AnalysisWallHandoff | null;
+  onConsumedWallHandoff?: () => void;
+  wallFullscreen?: boolean;
+  onToggleWallFullscreen?: () => void;
+  onActiveTabChange?: (tab: string) => void;
+} = {}) {
+  const confirm = useConfirm();
+  const { advancedMode } = useUiMode();
   // Registered models & analysis configuration
   const [models, setModels] = useState<Model[]>([]);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
@@ -210,9 +270,17 @@ export default function VideoAnalysis() {
 
   // Staged local multi-file uploads
   const [stagedFiles, setStagedFiles] = useState<File[]>([]);
+  const [viEnabled, setViEnabled] = useState<boolean>(true);
+  const [viOcrModel, setViOcrModel] = useState<'cct-s-v2-global-model' | 'cct-xs-v2-global-model'>('cct-s-v2-global-model');
+  const [viAttributesEnabled, setViAttributesEnabled] = useState<boolean>(true);
+  const [viMakeModelEnabled, setViMakeModelEnabled] = useState<boolean>(false);
+  const [aiProvenance, setAiProvenance] = useState<AiContainmentSummary | null>(null);
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [uploading, setUploading] = useState<boolean>(false);
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadStartedAt, setUploadStartedAt] = useState<number | null>(null);
+  const [progressNowMs, setProgressNowMs] = useState<number>(() => Date.now());
+  const prevActiveJobIdsRef = useRef<Set<string>>(new Set());
   const [lastBatchResults, setLastBatchResults] = useState<BatchUploadFileResult[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -275,6 +343,33 @@ export default function VideoAnalysis() {
   const [previewNonce, setPreviewNonce] = useState<number>(0);
   const [expandedPane, setExpandedPane] = useState<'dual' | 'original' | 'analyzed' | null>(null);
   const dualStageRef = useRef<HTMLDivElement | null>(null);
+  const modalOverlayHostRef = useRef<HTMLDivElement | null>(null);
+  const [modalCurrentTime, setModalCurrentTime] = useState<number>(0);
+
+  // Contextual Video Information Overlay state (persisted Enable/Disable toggle + JSON/JSONL feed)
+  const [contextOverlayEnabled, setContextOverlayEnabled] = useState<boolean>(() =>
+    loadContextualOverlayEnabled(typeof window !== 'undefined' ? window.localStorage : null, true),
+  );
+  const [contextFeed, setContextFeed] = useState<ContextualFeedResponse | null>(null);
+  const [contextFeedLoading, setContextFeedLoading] = useState<boolean>(false);
+
+  const toggleContextOverlay = useCallback(() => {
+    setContextOverlayEnabled((prev) => {
+      const next = !prev;
+      persistContextualOverlayEnabled(typeof window !== 'undefined' ? window.localStorage : null, next);
+      return next;
+    });
+  }, []);
+
+  const toggleModalTrueFullscreen = useCallback(() => {
+    const host = modalOverlayHostRef.current;
+    if (!host || typeof document === 'undefined') return;
+    if (document.fullscreenElement === host) {
+      void document.exitFullscreen().catch(() => {});
+    } else if (typeof host.requestFullscreen === 'function') {
+      void host.requestFullscreen().catch(() => {});
+    }
+  }, []);
 
   // Intrinsic original video dimensions & non-cropping Zoom/Pan state
   const [intrinsicDims, setIntrinsicDims] = useState<{ width: number; height: number }>({
@@ -295,9 +390,24 @@ export default function VideoAnalysis() {
   const [modalZoomFactor, setModalZoomFactor] = useState<number>(1.0);
 
   // Results, timeline & table filters
+  type VATab = 'config' | 'queue' | 'player' | 'wall' | 'results';
+  const [activeVATab, setActiveVATab] = useState<VATab>('config');
+
+  useEffect(() => {
+    if (pendingWallHandoff && pendingWallHandoff.jobIds.length > 0) {
+      setActiveVATab('wall');
+    }
+  }, [pendingWallHandoff]);
+
+  useEffect(() => {
+    onActiveTabChange?.(activeVATab);
+  }, [activeVATab, onActiveTabChange]);
+
   const [activeResultsTab, setActiveResultsTab] = useState<
-    'events' | 'detections' | 'review' | 'history'
+    'events' | 'detections' | 'review' | 'f02' | 'history'
   >('events');
+  const [f02Data, setF02Data] = useState<JobObservationsResponse | null>(null);
+  const [f02Loading, setF02Loading] = useState<boolean>(false);
   const [classFilter, setClassFilter] = useState<string>('all');
   const [showAllInferencedFrames, setShowAllInferencedFrames] = useState<boolean>(false);
   const [jsonModalOpen, setJsonModalOpen] = useState<boolean>(false);
@@ -444,6 +554,12 @@ export default function VideoAnalysis() {
         if (cfg) {
           setSamplingFps(cfg.default_sampling_fps ?? 2.0);
           setDatasetAvailable(Boolean(cfg.phase5f_dataset_available));
+          if (cfg.ai_provenance) {
+            setAiProvenance(cfg.ai_provenance);
+            if (!cfg.ai_provenance.vehicledino_enabled_by_policy) {
+              setViMakeModelEnabled(false);
+            }
+          }
         }
         await refreshQueueAndHistory();
       } catch (err) {
@@ -484,6 +600,36 @@ export default function VideoAnalysis() {
     if (!queueSnapshot) return false;
     const c = queueSnapshot.counts;
     return (c.PROCESSING || 0) + (c.QUEUED || 0) + (c.VALIDATING || 0) + (c.PENDING || 0) > 0;
+  }, [queueSnapshot]);
+
+  useEffect(() => {
+    if (!hasActiveQueueWork && !uploading && (!selectedJobDetail || isJobTerminal(selectedJobDetail))) {
+      return;
+    }
+    const tick = window.setInterval(() => {
+      setProgressNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [hasActiveQueueWork, selectedJobDetail, uploading]);
+
+  // Play soft completion chime when an active analysis job finishes
+  useEffect(() => {
+    const jobs = queueSnapshot?.jobs || [];
+    const currentlyActive = new Set<string>();
+    let newlyCompleted = false;
+    for (const job of jobs) {
+      const id = String(job.id);
+      const st = canonicalStatus(job);
+      if (ACTIVE_QUEUE_STATUSES.has(st)) {
+        currentlyActive.add(id);
+      } else if (st === 'COMPLETED' && prevActiveJobIdsRef.current.has(id)) {
+        newlyCompleted = true;
+      }
+    }
+    prevActiveJobIdsRef.current = currentlyActive;
+    if (newlyCompleted) {
+      playAudioCue('taskComplete');
+    }
   }, [queueSnapshot]);
 
   useEffect(() => {
@@ -556,6 +702,7 @@ export default function VideoAnalysis() {
     if (!expandedPane) return;
     setModalZoomMode('fit');
     setModalZoomFactor(1.0);
+    setModalCurrentTime(currentTime);
     const timer = window.setTimeout(() => {
       const el = modalViewportRef.current;
       if (!el) return;
@@ -703,6 +850,50 @@ export default function VideoAnalysis() {
     }, 60);
   }, []);
 
+  // Pending seek timestamp applied when navigating from Queue/Results into Dual Player Stage
+  const pendingSeekRef = useRef<number | null>(null);
+
+  const openJobInPlayer = useCallback(
+    (jobId: string, targetSeconds?: number) => {
+      setSelectedJobId(jobId);
+      setActiveVATab('player');
+      if (typeof targetSeconds === 'number' && Number.isFinite(targetSeconds)) {
+        pendingSeekRef.current = Math.max(0, targetSeconds);
+        seekBothVideos(targetSeconds);
+      } else {
+        pendingSeekRef.current = null;
+      }
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [seekBothVideos],
+  );
+
+  const jumpToTimestampInPlayer = useCallback(
+    (targetSeconds: number) => {
+      const clamped = Math.max(0, targetSeconds);
+      pendingSeekRef.current = clamped;
+      setActiveVATab('player');
+      seekBothVideos(clamped);
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [seekBothVideos],
+  );
+
+  useEffect(() => {
+    if (activeVATab !== 'player' || pendingSeekRef.current === null) return;
+    const target = pendingSeekRef.current;
+    const id = window.setTimeout(() => {
+      if (origVideoRef.current || aiVideoRef.current) {
+        seekBothVideos(target);
+      }
+    }, 80);
+    return () => window.clearTimeout(id);
+  }, [activeVATab, selectedJobId, seekBothVideos]);
+
   const togglePlayBoth = useCallback(async () => {
     const orig = origVideoRef.current;
     const ai = aiVideoRef.current;
@@ -841,6 +1032,8 @@ export default function VideoAnalysis() {
     if (stagedFiles.length === 0 || uploading) return;
     setUploading(true);
     setUploadProgress(0);
+    setUploadStartedAt(Date.now());
+    setProgressNowMs(Date.now());
     setError('');
     setNotice('');
     setLastBatchResults([]);
@@ -857,6 +1050,10 @@ export default function VideoAnalysis() {
           samplingFps,
           confidence: validConf,
           autoStart: true,
+          enableVehicleIntelligence: viEnabled,
+          vehicleOcrModel: viOcrModel,
+          enableVehicleAttributes: viAttributesEnabled,
+          enableVehicleMakeModel: viMakeModelEnabled,
         },
         (pct) => setUploadProgress(pct),
       );
@@ -866,6 +1063,9 @@ export default function VideoAnalysis() {
 
       const firstCreatedId = resp.jobs?.[0]?.id ? String(resp.jobs[0].id) : undefined;
       await refreshQueueAndHistory(firstCreatedId);
+      if (resp.accepted_count > 0) {
+        setActiveVATab('queue');
+      }
       setNotice(
         `Batch upload processed: ${resp.accepted_count} video(s) queued` +
           (resp.rejected_count > 0 ? `, ${resp.rejected_count} rejected by validation.` : '.'),
@@ -874,6 +1074,7 @@ export default function VideoAnalysis() {
       setError(err instanceof Error ? err.message : 'Batch video upload failed.');
     } finally {
       setUploading(false);
+      setUploadStartedAt(null);
     }
   };
 
@@ -888,7 +1089,7 @@ export default function VideoAnalysis() {
       });
       setCatalogue(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load Phase 5F dataset catalogue.');
+      setError(err instanceof Error ? err.message : 'Could not load validation dataset catalogue.');
     } finally {
       setCatalogueLoading(false);
     }
@@ -923,8 +1124,11 @@ export default function VideoAnalysis() {
       setSelectedClipIds([]);
       const firstId = resp.jobs?.[0]?.id ? String(resp.jobs[0].id) : undefined;
       await refreshQueueAndHistory(firstId);
+      if (resp.accepted_count > 0) {
+        setActiveVATab('queue');
+      }
       setNotice(
-        `Imported ${resp.accepted_count} validated Phase 5F dataset video(s) into the persistent queue.`,
+        `Imported ${resp.accepted_count} validated dataset video(s) into the persistent queue.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Dataset import failed.');
@@ -986,6 +1190,7 @@ export default function VideoAnalysis() {
         },
       ];
     });
+    setActiveVATab('results');
     setActiveResultsTab('review');
     setNotice(
       `Staged ${decision} annotation for ${ev.class_name} (${formatPts(ev.start_seconds)}–${formatPts(ev.end_seconds)}). Click "Save Human Review" to persist.`,
@@ -1031,7 +1236,13 @@ export default function VideoAnalysis() {
       });
       await loadJobFullDetail(String(selectedJob.id), true);
       await refreshQueueAndHistory(String(selectedJob.id));
-      setNotice('Human review saved (kept strictly separate from MODEL_PROPOSED predictions).');
+      try {
+        const obs = await api.jobObservations(selectedJob.id);
+        setF02Data(obs);
+      } catch {
+        // ignore if job observations not yet indexed
+      }
+      setNotice('Human review saved (kept strictly separate from AI detections and logged in review history).');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save human review.');
     } finally {
@@ -1057,9 +1268,78 @@ export default function VideoAnalysis() {
       const payload = await api.analysisPhase5fExport(selectedJob.id);
       const stem = (selectedJob.source_filename || `job-${selectedJob.id}`).replace(/\.[^.]+$/, '');
       triggerJsonDownload(payload, `${stem}-phase5f.json`);
-      setNotice('Exported Phase 5F temporal validation JSON.');
+      setNotice('Exported temporal validation JSON.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Phase 5F export failed.');
+      setError(err instanceof Error ? err.message : 'Temporal validation export failed.');
+    }
+  };
+
+  const loadF02ForSelectedJob = useCallback(async (jid: string) => {
+    if (!jid) {
+      setF02Data(null);
+      return;
+    }
+    setF02Loading(true);
+    try {
+      const obs = await api.jobObservations(jid);
+      setF02Data(obs);
+    } catch {
+      setF02Data(null);
+    } finally {
+      setF02Loading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedJobId && (activeResultsTab === 'f02' || isJobTerminal(selectedJob))) {
+      void loadF02ForSelectedJob(selectedJobId);
+    } else if (!selectedJobId) {
+      setF02Data(null);
+    }
+  }, [selectedJobId, activeResultsTab, selectedJob?.state, loadF02ForSelectedJob]);
+
+  // Load human-readable time-synchronized Contextual Video Information Overlay from JSON/JSONL artifact
+  useEffect(() => {
+    if (!selectedJobId || !contextOverlayEnabled) {
+      if (!selectedJobId) setContextFeed(null);
+      return;
+    }
+    let cancelled = false;
+    setContextFeedLoading(true);
+    void api
+      .analysisContextualFeed(selectedJobId)
+      .then((res) => {
+        if (!cancelled) setContextFeed(res);
+      })
+      .catch(() => {
+        if (!cancelled) setContextFeed(null);
+      })
+      .finally(() => {
+        if (!cancelled) setContextFeedLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedJobId, selectedJob?.state, contextOverlayEnabled]);
+
+  const handleExportF02 = async (format: 'json' | 'jsonl') => {
+    if (!selectedJob) return;
+    try {
+      const { blob, filename } = await api.downloadF02Export({
+        format,
+        job_id: String(selectedJob.id),
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`Exported versioned ${format.toUpperCase()} evidence package (${filename}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `${format.toUpperCase()} evidence export failed.`);
     }
   };
 
@@ -1127,53 +1407,66 @@ export default function VideoAnalysis() {
 
   return (
     <div className="view analysis-workspace">
-      <PageTitle
-        eyebrow="MULTI-MODEL VIDEO ANALYTICS PLATFORM"
-        title="Video analysis"
-        subtitle="Select General YOLO or verified Fire/Smoke ONNX, enqueue multi-video uploads or Phase 5F dataset clips, inspect synchronized dual previews, and perform human temporal verification."
+      <SecondaryHeader<VATab>
+        tabs={[
+          { id: 'config', label: 'Setup & Upload', icon: UploadCloud },
+          { id: 'queue', label: 'Batch Queue', icon: ListFilter, badge: queueSnapshot?.jobs.length || undefined },
+          { id: 'player', label: 'Dual Player Stage', icon: Film },
+          { id: 'wall', label: 'Multi-Video Wall', icon: LayoutGrid },
+          { id: 'results', label: 'Results & Review', icon: FileSpreadsheet, badge: selectedJob ? 'Active' : undefined },
+        ]}
+        activeTab={activeVATab}
+        onTabChange={setActiveVATab}
         actions={
-          <>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             {datasetAvailable && (
               <button
                 type="button"
-                className="button button-secondary"
+                className="button button-secondary button-sm"
                 onClick={() => setDatasetModalOpen(true)}
               >
-                <Database size={15} />
-                Import Phase 5F Dataset (87)
+                <Database size={14} />
+                Import Phase 5F (87)
               </button>
             )}
             <button
               type="button"
-              className="button button-secondary"
+              className="button button-secondary button-sm"
               onClick={() =>
                 void runQueueAction(async () => {
                   const rawModels = await api.models();
                   applyModelsInventory(asList<Model>(rawModels, 'models'));
+                  const qSnap = await api.analysisQueue();
+                  setQueueSnapshot(qSnap);
                 })
               }
               disabled={queueActionBusy || loadingInitial}
             >
-              <RefreshCw size={15} className={queueActionBusy ? 'spin' : ''} />
+              <RefreshCw size={14} className={queueActionBusy ? 'spin' : ''} />
               Refresh
             </button>
-          </>
+          </div>
         }
+      />
+
+      <AiProvenanceBanner
+        scope="fire_smoke_and_anpr"
+        provenance={aiProvenance}
+        vehicledinoEnabled={Boolean(aiProvenance?.vehicledino_enabled_by_policy)}
       />
 
       {error && <Notice kind="error">{error}</Notice>}
       {notice && <Notice kind="success">{notice}</Notice>}
 
-      {/* =====================================================================
-          SECTION A & B: MODEL SELECTION + SAMPLING CONFIG + UPLOAD/IMPORT
-          ===================================================================== */}
-      <div className="va-top-grid">
+      {/* TAB 1: MODEL CONFIG & UPLOAD QUEUE */}
+      {activeVATab === 'config' && (
+        <div className="va-top-grid">
         <section className="panel va-config-panel">
           <div className="panel-heading">
             <div>
-              <h2>1. Model &amp; sampling configuration</h2>
+              <h2>Detection Models</h2>
               <p>
-                Select one model or <b>Select All Models</b> to detect people/vehicles/objects and fire/smoke hazards simultaneously on every sampled frame.
+                Choose which AI models to run on uploaded videos. Use <b>Select All Models</b> to detect people, vehicles, and fire/smoke together.
               </p>
             </div>
             <span className="panel-heading-icon">
@@ -1314,50 +1607,114 @@ export default function VideoAnalysis() {
             </div>
           )}
 
-          <div className="va-sampling-grid">
-            <label>
-              <span>Frame sampling rate</span>
-              <select
-                value={String(samplingFps)}
-                onChange={(ev) => setSamplingFps(Number(ev.target.value))}
-              >
-                {SAMPLING_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={String(opt.value)}>
-                    {opt.label} — {opt.hint}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label>
-              <span>Confidence threshold</span>
-              <input
-                type="number"
-                min={0.05}
-                max={0.99}
-                step={0.05}
-                value={confidenceOverride}
-                onChange={(ev) => setConfidenceOverride(ev.target.value)}
-              />
-            </label>
+          <div className="vi-inline-config-bar">
+            <div className="vi-inline-config-header">
+              <strong>Vehicle Intelligence &amp; ANPR (FastALPR + OpenVINO)</strong>
+              <label className="bulk-checkbox">
+                <input
+                  type="checkbox"
+                  checked={viEnabled}
+                  onChange={(e) => setViEnabled(e.target.checked)}
+                />
+                <span>Enable on detected vehicle frames</span>
+              </label>
+            </div>
+            {viEnabled ? (
+              <div className="bulk-toggles-row" style={{ marginTop: 0 }}>
+                <label className="bulk-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={viAttributesEnabled}
+                    onChange={(e) => setViAttributesEnabled(e.target.checked)}
+                  />
+                  <span>Colour &amp; Type (OpenVINO ~4ms)</span>
+                </label>
+                <label
+                  className="bulk-checkbox"
+                  title={
+                    aiProvenance?.vehicledino_enabled_by_policy
+                      ? 'Experimental VehicleDINO make/model estimation'
+                      : aiProvenance?.vehicledino_disabled_notice ||
+                        'Disabled by Phase 0 AI containment (ENABLE_EXPERIMENTAL_VEHICLEDINO=false)'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(aiProvenance?.vehicledino_enabled_by_policy) && viMakeModelEnabled}
+                    disabled={!aiProvenance?.vehicledino_enabled_by_policy}
+                    onChange={(e) => setViMakeModelEnabled(e.target.checked)}
+                  />
+                  <span>
+                    Make &amp; Model{' '}
+                    {aiProvenance?.vehicledino_enabled_by_policy
+                      ? '(Experimental VehicleDINO · ~7.8s/crop)'
+                      : '(Disabled by Phase 0 Containment)'}
+                  </span>
+                </label>
+                <label className="bulk-checkbox">
+                  <span>OCR:</span>
+                  <select
+                    value={viOcrModel}
+                    onChange={(e) =>
+                      setViOcrModel(
+                        e.target.value as 'cct-s-v2-global-model' | 'cct-xs-v2-global-model',
+                      )
+                    }
+                  >
+                    <option value="cct-s-v2-global-model">cct-s-v2 (Default)</option>
+                    <option value="cct-xs-v2-global-model">cct-xs-v2 (Faster CPU)</option>
+                  </select>
+                </label>
+              </div>
+            ) : null}
           </div>
 
-          <div className="va-sampling-disclaimer">
-            <SlidersHorizontal size={14} />
-            <span>
-              {samplingFps > 0
-                ? `Sampling at ${samplingFps} FPS inferences sampled keyframes to conserve CPU while MultiObjectVideoTracker stabilizes and visually tracks continuous smoke/fire/objects across intermediate frames (stored JSON/Phase 5F records remain strictly inferenced-only).`
-                : 'Full source FPS selected: every decoded video frame will be inferenced and spatially tracked using true container PTS timestamps.'}
-            </span>
-          </div>
+          <TechnicalDetails summary="Advanced sampling & confidence settings">
+            <div className="va-sampling-grid">
+              <label>
+                <span>Frame sampling rate</span>
+                <select
+                  value={String(samplingFps)}
+                  onChange={(ev) => setSamplingFps(Number(ev.target.value))}
+                >
+                  {SAMPLING_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={String(opt.value)}>
+                      {opt.label} — {opt.hint}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label>
+                <span>Confidence threshold</span>
+                <input
+                  type="number"
+                  min={0.05}
+                  max={0.99}
+                  step={0.05}
+                  value={confidenceOverride}
+                  onChange={(ev) => setConfidenceOverride(ev.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="va-sampling-disclaimer">
+              <SlidersHorizontal size={14} />
+              <span>
+                {samplingFps > 0
+                  ? `Analyzing ${samplingFps} frames per second balances CPU speed with continuous tracking across intermediate frames.`
+                  : 'Full frame rate selected: every decoded frame will be analyzed.'}
+              </span>
+            </div>
+          </TechnicalDetails>
         </section>
 
         <section className="panel va-upload-panel">
           <div className="panel-heading">
             <div>
-              <h2>2. Add videos to batch queue</h2>
+              <h2>Upload Videos</h2>
               <p>
-                Upload single or multiple videos with FFprobe validation, or import directly from the 87-video Phase 5F dataset.
+                Drop one or more video files to add them to the processing queue.
               </p>
             </div>
             <span className="panel-heading-icon">
@@ -1434,17 +1791,28 @@ export default function VideoAnalysis() {
             </div>
           )}
 
-          {uploading && (
-            <div className="va-upload-progress">
-              <div className="va-upload-progress-head">
-                <span>Streaming &amp; validating upload batch…</span>
-                <b>{uploadProgress}%</b>
+          {uploading && (() => {
+            const timing = formatProgressTiming(uploadStartedAt, uploadProgress, progressNowMs);
+            return (
+              <div className="va-upload-progress">
+                <div className="va-upload-progress-head">
+                  <span>Streaming &amp; validating upload batch…</span>
+                  <b>{uploadProgress}%</b>
+                </div>
+                <div className="va-progress-track">
+                  <div className="va-progress-fill" style={{ width: `${uploadProgress}%` }} />
+                </div>
+                {timing && (
+                  <div className="va-progress-eta-row">
+                    <span className="va-progress-eta-meta">
+                      <span>Elapsed: {timing.elapsed}</span>
+                      {timing.remaining && <span>Est. remaining: {timing.remaining}</span>}
+                    </span>
+                  </div>
+                )}
               </div>
-              <div className="va-progress-track">
-                <div className="va-progress-fill" style={{ width: `${uploadProgress}%` }} />
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           <div className="va-upload-actions">
             <button
@@ -1462,7 +1830,7 @@ export default function VideoAnalysis() {
               Enqueue {stagedFiles.length > 0 ? `${stagedFiles.length} Video(s)` : 'Selected Videos'}
             </button>
 
-            {datasetAvailable && (
+            {datasetAvailable && advancedMode && (
               <button
                 type="button"
                 className="button button-secondary"
@@ -1470,7 +1838,7 @@ export default function VideoAnalysis() {
                 disabled={uploading}
               >
                 <FolderOpen size={15} />
-                Browse Phase 5F Catalogue (87)
+                Browse Benchmark Video Catalogue (87)
               </button>
             )}
           </div>
@@ -1496,10 +1864,10 @@ export default function VideoAnalysis() {
           )}
         </section>
       </div>
+      )}
 
-      {/* =====================================================================
-          SECTION C: PERSISTENT FIFO VIDEO ANALYSIS QUEUE & BATCH PROGRESS
-          ===================================================================== */}
+      {/* TAB 2: PERSISTENT FIFO ANALYSIS QUEUE */}
+      {activeVATab === 'queue' && (
       <section className="panel va-queue-panel">
         <div className="panel-heading">
           <div>
@@ -1605,7 +1973,7 @@ export default function VideoAnalysis() {
         {!queueSnapshot || queueSnapshot.jobs.length === 0 ? (
           <div className="va-empty-queue-bar">
             <span>
-              Queue is currently empty. Upload videos or import Phase 5F dataset clips above, or inspect any completed job from History below.
+              Queue is currently empty. Upload videos above or inspect any completed job from History below.
             </span>
           </div>
         ) : (
@@ -1634,7 +2002,7 @@ export default function VideoAnalysis() {
                     <tr
                       key={jid}
                       className={isSel ? 'is-selected-row' : ''}
-                      onClick={() => setSelectedJobId(jid)}
+                      onClick={() => openJobInPlayer(jid)}
                     >
                       <td>
                         {st === 'PROCESSING'
@@ -1680,6 +2048,15 @@ export default function VideoAnalysis() {
                           <small>
                             {Math.round(job.progress || 0)}%
                             {job.processing_fps ? ` · ${job.processing_fps.toFixed(1)} inf/s` : ''}
+                            {active && (() => {
+                              const startRaw = job.started_at || job.created_at;
+                              const startMs = startRaw ? Date.parse(startRaw) : NaN;
+                              const timing = Number.isFinite(startMs)
+                                ? formatProgressTiming(startMs, job.progress || 0, progressNowMs)
+                                : null;
+                              if (!timing) return '';
+                              return ` · ${timing.elapsed}${timing.remaining ? ` (ETA ${timing.remaining})` : ''}`;
+                            })()}
                           </small>
                         </div>
                       </td>
@@ -1691,7 +2068,7 @@ export default function VideoAnalysis() {
                           <button
                             type="button"
                             className="button button-secondary va-btn-xs"
-                            onClick={() => setSelectedJobId(jid)}
+                            onClick={() => openJobInPlayer(jid)}
                           >
                             Open
                           </button>
@@ -1753,10 +2130,10 @@ export default function VideoAnalysis() {
           </div>
         )}
       </section>
+      )}
 
-      {/* =====================================================================
-          SECTION D: SYNCHRONIZED DUAL VIDEO PREVIEW (ORIGINAL vs AI ANALYZED)
-          ===================================================================== */}
+      {/* TAB 3: DUAL VIDEO PREVIEW PLAYER STAGE */}
+      {activeVATab === 'player' && (
       <section className="panel va-dual-player-panel" ref={dualStageRef}>
         <div className="panel-heading">
           <div>
@@ -1802,6 +2179,18 @@ export default function VideoAnalysis() {
               )}
               <button
                 type="button"
+                className={`button va-btn-sm ${
+                  contextOverlayEnabled ? 'button-primary' : 'button-secondary'
+                }`}
+                onClick={toggleContextOverlay}
+                aria-pressed={contextOverlayEnabled}
+                title="Toggle live contextual video information overlay from JSON/JSONL analysis results"
+              >
+                <MessageSquareText size={14} />
+                {contextOverlayEnabled ? 'Context Overlay: On' : 'Context Overlay: Off'}
+              </button>
+              <button
+                type="button"
                 className="button button-secondary va-btn-sm"
                 onClick={toggleDualFullscreen}
                 title="Fullscreen synchronized dual view"
@@ -1817,7 +2206,25 @@ export default function VideoAnalysis() {
           <EmptyState
             icon={FileVideo}
             title="Select or enqueue a video to begin inspection"
-            description="Choose any queued or completed job, upload new footage, or import a validated Phase 5F clip."
+            description="Choose any queued or completed job, or upload new footage to begin analysis."
+            action={
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="button button-primary"
+                  onClick={() => setActiveVATab('queue')}
+                >
+                  Open Batch Queue
+                </button>
+                <button
+                  type="button"
+                  className="button button-secondary"
+                  onClick={() => setActiveVATab('config')}
+                >
+                  Upload Video
+                </button>
+              </div>
+            }
           />
         ) : (
           <>
@@ -1985,6 +2392,11 @@ export default function VideoAnalysis() {
                         ev.currentTarget.playbackRate = playbackRate;
                         ev.currentTarget.volume = volume;
                         ev.currentTarget.muted = muted;
+                        if (pendingSeekRef.current !== null) {
+                          const target = pendingSeekRef.current;
+                          pendingSeekRef.current = null;
+                          seekBothVideos(target);
+                        }
                       }}
                       onPlay={() => {
                         setIsPlaying(true);
@@ -2121,6 +2533,14 @@ export default function VideoAnalysis() {
                               height: ev.currentTarget.videoHeight,
                             });
                           }
+                          if (pendingSeekRef.current !== null) {
+                            const target = pendingSeekRef.current;
+                            try {
+                              ev.currentTarget.currentTime = target;
+                            } catch {
+                              // Ignore seek failure
+                            }
+                          }
                         }}
                         onSeeked={(ev) => {
                           if (!syncingRef.current && origVideoRef.current) {
@@ -2149,6 +2569,21 @@ export default function VideoAnalysis() {
                     </div>
                   )}
                   {aiMediaError && <div className="va-pane-error-overlay">{aiMediaError}</div>}
+                  {selectedJob && selectedTerminal && (
+                    <ContextualVideoOverlay
+                      enabled={contextOverlayEnabled}
+                      feed={contextFeed}
+                      loading={contextFeedLoading}
+                      currentTime={currentTime}
+                      videoWidth={assessedDims.width}
+                      videoHeight={assessedDims.height}
+                      stageWidth={paneStageSize.width}
+                      stageHeight={paneStageSize.height}
+                      renderedVideoWidth={inlineMediaSize.width}
+                      bottomClearancePx={12}
+                      compact={true}
+                    />
+                  )}
                 </div>
               </div>
             </div>
@@ -2438,11 +2873,24 @@ export default function VideoAnalysis() {
           </>
         )}
       </section>
+      )}
 
-      {/* =====================================================================
-          SECTION F, G & PHASE 9: EVENTS, DETECTIONS TABLE, HUMAN REVIEW, HISTORY
-          ===================================================================== */}
-      {selectedJob && (
+      {/* TAB 4: MULTI-VIDEO ANALYSIS WALL */}
+      {activeVATab === 'wall' && (
+        <AnalysisVideoWall
+          userId={String(user?.id ?? 'anonymous')}
+          canManageReview={user?.role !== 'viewer'}
+          onOpenJobInDualPlayer={(jid, seekSec) => openJobInPlayer(jid, seekSec)}
+          pendingHandoff={pendingWallHandoff}
+          onConsumedHandoff={onConsumedWallHandoff}
+          wallFullscreen={wallFullscreen}
+          onToggleWallFullscreen={onToggleWallFullscreen}
+        />
+      )}
+
+      {/* TAB 5: RESULTS, DETECTIONS, HUMAN REVIEW & HISTORY */}
+      {activeVATab === 'results' && (
+        selectedJob ? (
         <section className="panel va-results-workspace">
           <div className="va-tabs-bar">
             <button
@@ -2450,42 +2898,53 @@ export default function VideoAnalysis() {
               className={`va-tab-btn ${activeResultsTab === 'events' ? 'is-active' : ''}`}
               onClick={() => setActiveResultsTab('events')}
             >
-              Proposed Temporal Events ({fireEvents.length + smokeEvents.length + generalEvents.length})
+              Detected Events ({fireEvents.length + smokeEvents.length + generalEvents.length})
             </button>
-            <button
-              type="button"
-              className={`va-tab-btn ${activeResultsTab === 'detections' ? 'is-active' : ''}`}
-              onClick={() => setActiveResultsTab('detections')}
-            >
-              Frame Detections ({selectedJob.result_summary?.total_detections ?? 0})
-            </button>
+            {advancedMode && (
+              <button
+                type="button"
+                className={`va-tab-btn ${activeResultsTab === 'detections' ? 'is-active' : ''}`}
+                onClick={() => setActiveResultsTab('detections')}
+              >
+                Frame Detections ({selectedJob.result_summary?.total_detections ?? 0})
+              </button>
+            )}
             <button
               type="button"
               className={`va-tab-btn ${activeResultsTab === 'review' ? 'is-active' : ''}`}
               onClick={() => setActiveResultsTab('review')}
             >
-              Human Review &amp; Phase 5F Annotation
+              Human Review
               {selectedJob.human_review?.video_classification
                 ? ` (${selectedJob.human_review.video_classification})`
                 : ''}
             </button>
+            {advancedMode && (
+              <button
+                type="button"
+                className={`va-tab-btn ${activeResultsTab === 'f02' ? 'is-active' : ''}`}
+                onClick={() => setActiveResultsTab('f02')}
+              >
+                Technical Evidence &amp; Exports
+                {f02Data?.evidence_assets?.length ? ` (${f02Data.evidence_assets.length})` : ''}
+              </button>
+            )}
             <button
               type="button"
               className={`va-tab-btn ${activeResultsTab === 'history' ? 'is-active' : ''}`}
               onClick={() => setActiveResultsTab('history')}
             >
-              Job History ({historyJobs.length})
+              History ({historyJobs.length})
             </button>
           </div>
 
-          {/* TAB 1: MODEL_PROPOSED TEMPORAL EVENTS SUMMARY */}
+          {/* TAB 1: DETECTED EVENTS SUMMARY */}
           {activeResultsTab === 'events' && (
             <div className="va-tab-body">
               <div className="va-provenance-banner">
-                <StatusBadge tone="warn">MODEL_PROPOSED</StatusBadge>
+                <StatusBadge tone="warn">AI Detected</StatusBadge>
                 <span>
-                  Temporal intervals below are AI-proposed using Phase 5F aggregation rules and are{' '}
-                  <b>never</b> automatically treated as verified ground truth. Click any event to seek both video players, or promote/reject it into Human Review.
+                  Click any detected event to jump both video players to that moment, or confirm/dismiss it in Human Review.
                 </span>
               </div>
 
@@ -2531,7 +2990,7 @@ export default function VideoAnalysis() {
                         <div
                           key={ev.event_id}
                           className={`va-event-card is-${ev.class_name}`}
-                          onClick={() => seekBothVideos(ev.start_seconds)}
+                          onClick={() => jumpToTimestampInPlayer(ev.start_seconds)}
                         >
                           <div className="va-event-card-top">
                             <b>
@@ -2585,7 +3044,7 @@ export default function VideoAnalysis() {
                     <div
                       key={ce.event_id}
                       className="va-event-card is-combined"
-                      onClick={() => seekBothVideos(ce.start_seconds)}
+                      onClick={() => jumpToTimestampInPlayer(ce.start_seconds)}
                     >
                       <b>
                         COMBINED FIRE + SMOKE · {formatPts(ce.start_seconds)} →{' '}
@@ -2599,7 +3058,7 @@ export default function VideoAnalysis() {
                     <div
                       key={ui.event_id}
                       className="va-event-card is-uncertain"
-                      onClick={() => seekBothVideos(ui.start_seconds)}
+                      onClick={() => jumpToTimestampInPlayer(ui.start_seconds)}
                     >
                       <b>
                         UNCERTAIN ({ui.class_name.toUpperCase()}) · {formatPts(ui.start_seconds)}
@@ -2615,7 +3074,7 @@ export default function VideoAnalysis() {
                     <div
                       key={`neg-${idx}`}
                       className="va-event-card is-negative"
-                      onClick={() => seekBothVideos(np.start_seconds)}
+                      onClick={() => jumpToTimestampInPlayer(np.start_seconds)}
                     >
                       <b>
                         NEGATIVE PERIOD · {formatPts(np.start_seconds)} → {formatPts(np.end_seconds)}
@@ -2696,7 +3155,7 @@ export default function VideoAnalysis() {
                         return (
                           <tr
                             key={row.key}
-                            onClick={() => seekBothVideos(row.timestamp)}
+                            onClick={() => jumpToTimestampInPlayer(row.timestamp)}
                             className="va-clickable-row"
                           >
                             <td>
@@ -2977,7 +3436,7 @@ export default function VideoAnalysis() {
                           <button
                             type="button"
                             className="button button-secondary va-btn-xs"
-                            onClick={() => seekBothVideos(ev.start_seconds)}
+                            onClick={() => jumpToTimestampInPlayer(ev.start_seconds)}
                           >
                             Seek
                           </button>
@@ -3000,6 +3459,248 @@ export default function VideoAnalysis() {
             </div>
           )}
 
+          {/* TAB 3B: F02 UNIFIED PROVENANCE, EVIDENCE ASSETS & REVIEW HISTORY */}
+          {activeResultsTab === 'f02' && (
+            <div className="va-tab-body">
+              <div className="f02-inspector-banner">
+                <div className="f02-badge-inline">
+                  <StatusBadge tone="blue">Unified Event &amp; Evidence Records</StatusBadge>
+                  <span>
+                    Job <code>{String(selectedJob.id).slice(0, 12)}…</code>
+                    {f02Data?.f02_ingested_at
+                      ? ` · Indexed ${new Date(f02Data.f02_ingested_at).toLocaleString()}`
+                      : ' · Pending terminal ingestion'}
+                  </span>
+                </div>
+                <div className="f02-export-actions">
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    disabled={!selectedTerminal}
+                    onClick={() => void handleExportF02('json')}
+                  >
+                    <FileJson size={13} />
+                    Export F02 JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    disabled={!selectedTerminal}
+                    onClick={() => void handleExportF02('jsonl')}
+                  >
+                    <Download size={13} />
+                    Export F02 JSONL
+                  </button>
+                </div>
+              </div>
+
+              {f02Loading && !f02Data ? (
+                <LoadingIndicator label="Loading source metadata, model snapshots, evidence, and reviews" />
+              ) : !f02Data ? (
+                <p className="form-hint">
+                  Source provenance and evidence records will appear automatically once this analysis job completes.
+                </p>
+              ) : (
+                <div className="f02-inspector" style={{ marginTop: 12 }}>
+                  <div className="f02-grid-2">
+                    <div className="f02-card">
+                      <h4>Canonical MediaSource &amp; Timestamp Policy</h4>
+                      {f02Data.source ? (
+                        <dl className="sc-details">
+                          <div>
+                            <dt>Source ID</dt>
+                            <dd>
+                              <code>{f02Data.source.id}</code>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Original URI</dt>
+                            <dd>
+                              <code>{f02Data.source.original_uri}</code>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Processing Derivative</dt>
+                            <dd>
+                              {f02Data.source.is_normalized_derivative ? (
+                                <span className="f02-deriv-pill">
+                                  Normalized processing copy ({f02Data.source.processing_uri}) · Original immutable
+                                </span>
+                              ) : (
+                                'Direct original stream (identity)'
+                              )}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Original SHA-256</dt>
+                            <dd>
+                              <code>{f02Data.source.original_sha256 || 'Not available'}</code>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Stream Time-Base &amp; Quality</dt>
+                            <dd>
+                              <code>{f02Data.source.timestamp_quality}</code>
+                              {f02Data.source.time_base
+                                ? ` (tb=${f02Data.source.time_base.num}/${f02Data.source.time_base.den})`
+                                : ''}
+                            </dd>
+                          </div>
+                        </dl>
+                      ) : (
+                        <p className="form-hint">Source record not yet registered.</p>
+                      )}
+                    </div>
+
+                    <div className="f02-card">
+                      <h4>Immutable Model Provenance Snapshots</h4>
+                      {(f02Data.model_provenance?.models || []).length === 0 ? (
+                        <p className="form-hint">
+                          Model: {selectedJob.model_name || 'Unknown'} ({selectedJob.model_role})
+                        </p>
+                      ) : (
+                        <div className="f02-review-list">
+                          {(f02Data.model_provenance.models || []).map((ms, idx) => (
+                            <div key={String(ms.snapshot_id || idx)} className="f02-review-entry">
+                              <div className="f02-review-entry-head">
+                                <b>{String(ms.model_name || 'Model')}</b>
+                                <StatusBadge tone="neutral">
+                                  {String(ms.model_role || 'general')} ·{' '}
+                                  {String(ms.model_format || 'pt').toUpperCase()}
+                                </StatusBadge>
+                              </div>
+                              <small className="cell-sub">
+                                SHA-256:{' '}
+                                <code>
+                                  {ms.model_sha256
+                                    ? `${String(ms.model_sha256).slice(0, 20)}…`
+                                    : 'N/A'}
+                                </code>{' '}
+                                · conf={String(ms.confidence_threshold ?? selectedJob.confidence)} ·
+                                iou={String(ms.iou_threshold ?? 'default')} · imgsz=
+                                {String(ms.input_size ?? 640)}
+                              </small>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="f02-grid-2">
+                    <div className="f02-card">
+                      <h4>Managed Evidence Assets ({f02Data.evidence_assets.length})</h4>
+                      {f02Data.evidence_assets.length === 0 ? (
+                        <p className="form-hint">No managed evidence assets registered yet.</p>
+                      ) : (
+                        <div className="f02-evidence-list">
+                          {f02Data.evidence_assets.map((asset) => (
+                            <div key={asset.id} className="f02-evidence-item">
+                              <div>
+                                <b>{asset.display_name}</b>{' '}
+                                <StatusBadge tone={asset.is_original ? 'blue' : 'neutral'}>
+                                  {asset.is_original ? 'ORIGINAL' : asset.asset_type}
+                                </StatusBadge>
+                                <br />
+                                <small className="cell-sub">
+                                  <code>{asset.logical_uri}</code>
+                                </small>
+                              </div>
+                              <a
+                                className="button button-secondary va-btn-xs"
+                                href={api.evidenceContentUrl(asset.id, true)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                <Download size={12} /> Download
+                              </a>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="f02-card">
+                      <h4>
+                        Session-Scoped Tracks ({f02Data.tracks_total}) &amp; Candidate Events (
+                        {f02Data.events_total})
+                      </h4>
+                      {f02Data.tracks.length > 0 && (
+                        <div className="f02-tracks-strip">
+                          {f02Data.tracks.slice(0, 24).map((tr) => (
+                            <span key={tr.id} className="sc-chip" title={tr.scope_notice}>
+                              #{tr.tracker_track_id} {tr.class_name} ({tr.observation_count}f)
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {f02Data.events.length === 0 ? (
+                        <p className="form-hint">No multi-frame candidate events proposed for this job.</p>
+                      ) : (
+                        <div className="f02-review-list">
+                          {f02Data.events.map((ev) => (
+                            <div
+                              key={String(ev.id)}
+                              className="f02-review-entry"
+                              style={{ cursor: 'pointer' }}
+                              onClick={() => {
+                                if (typeof ev.start_timestamp_s === 'number') {
+                                  jumpToTimestampInPlayer(ev.start_timestamp_s);
+                                }
+                              }}
+                            >
+                              <div className="f02-review-entry-head">
+                                <b>{ev.title}</b>
+                                <StatusBadge
+                                  tone={
+                                    ev.provenance_status === 'HUMAN_VERIFIED' ? 'good' : 'warn'
+                                  }
+                                >
+                                  {ev.provenance_status || 'MODEL_PROPOSED'}
+                                </StatusBadge>
+                              </div>
+                              <small className="cell-sub">
+                                Lifecycle: <b>{ev.lifecycle_state || ev.status}</b> · Review:{' '}
+                                <b>{ev.effective_review_status || 'UNREVIEWED'}</b> ·{' '}
+                                {ev.detections_count ?? 0} linked detections
+                              </small>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="f02-card">
+                    <h4>Append-Only Review History ({f02Data.reviews.length})</h4>
+                    {f02Data.reviews.length === 0 ? (
+                      <p className="form-hint">
+                        No human review entries appended for this job yet.
+                      </p>
+                    ) : (
+                      <div className="f02-review-list">
+                        {f02Data.reviews.map((rev) => (
+                          <div key={rev.id} className="f02-review-entry">
+                            <div className="f02-review-entry-head">
+                              <StatusBadge tone="blue">
+                                {rev.target_type} · {rev.action}
+                              </StatusBadge>
+                              <small>
+                                {rev.reviewer_name || rev.reviewer_email || 'Operator'} ·{' '}
+                                {rev.created_at ? new Date(rev.created_at).toLocaleString() : ''}
+                              </small>
+                            </div>
+                            {rev.notes && <p>{rev.notes}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* TAB 4: COMPLETED HISTORY */}
           {activeResultsTab === 'history' && (
             <div className="va-tab-body">
@@ -3013,16 +3714,22 @@ export default function VideoAnalysis() {
                     className="button button-secondary va-btn-xs"
                     disabled={hasActiveQueueWork || queueActionBusy}
                     onClick={() => {
-                      if (
-                        window.confirm(
-                          'Permanently delete all completed history records? Imported Phase 5F dataset videos will NOT be deleted.',
-                        )
-                      ) {
+                      const run = async () => {
+                        const ok = await confirm({
+                          title: 'Clear all analysis history?',
+                          message: 'Permanently delete all completed analysis history records from VIMAS?',
+                          consequences: 'Saved analysis job records and generated outputs will be removed. Original dataset clip files will remain untouched.',
+                          confirmLabel: 'Clear All History',
+                          cancelLabel: 'Keep History',
+                          tone: 'danger',
+                        });
+                        if (!ok) return;
                         void runQueueAction(
                           () => api.deleteAllAnalyses(),
-                          'Cleared analysis history (Phase 5F dataset files preserved untouched).',
+                          'Cleared analysis history (original dataset files preserved untouched).',
                         );
-                      }
+                      };
+                      void run();
                     }}
                   >
                     <Trash2 size={13} />
@@ -3052,7 +3759,7 @@ export default function VideoAnalysis() {
                         <tr
                           key={hid}
                           className={hid === selectedJobId ? 'is-selected-row' : ''}
-                          onClick={() => setSelectedJobId(hid)}
+                          onClick={() => openJobInPlayer(hid)}
                         >
                           <td>{h.source_filename || hid}</td>
                           <td>{h.model_name || 'YOLO'}</td>
@@ -3077,9 +3784,9 @@ export default function VideoAnalysis() {
                               <button
                                 type="button"
                                 className="button button-secondary va-btn-xs"
-                                onClick={() => setSelectedJobId(hid)}
+                                onClick={() => openJobInPlayer(hid)}
                               >
-                                Inspect
+                                Open
                               </button>
                               {TERMINAL_QUEUE_STATUSES.has(st) && (
                                 <>
@@ -3088,12 +3795,14 @@ export default function VideoAnalysis() {
                                     className="button button-secondary va-btn-xs"
                                     onClick={() =>
                                       void runQueueAction(
-                                        () =>
-                                          api.reanalyzeAnalysis(
+                                        async () => {
+                                          await api.reanalyzeAnalysis(
                                             hid,
                                             selectedModelIds.length > 0 ? selectedModelIds : undefined,
                                             samplingFps,
-                                          ),
+                                          );
+                                          setActiveVATab('queue');
+                                        },
                                         `Enqueued re-analysis of ${h.source_filename}.`,
                                       )
                                     }
@@ -3127,6 +3836,15 @@ export default function VideoAnalysis() {
             </div>
           )}
         </section>
+        ) : (
+          <section className="panel va-results-workspace">
+            <EmptyState
+              icon={FileSpreadsheet}
+              title="No active video selected"
+              description="Select a completed or processing job from the Batch Queue tab to inspect its detections and temporal events."
+            />
+          </section>
+        )
       )}
 
       {/* =====================================================================
@@ -3137,7 +3855,7 @@ export default function VideoAnalysis() {
         onClose={() => {
           if (!importingDataset) setDatasetModalOpen(false);
         }}
-        title="Import from validated Phase 5F dataset (87 videos)"
+        title="Import from validated test dataset (87 videos)"
         description="Controlled read-only import from reports/final_video_compatibility.csv. The 6 rawvideo clips automatically preview from raw/ while running inference on normalized/mjpeg_rawvideo/."
         size="large"
         footer={
@@ -3488,6 +4206,26 @@ export default function VideoAnalysis() {
 
                   <button
                     type="button"
+                    className={`button va-btn-xs ${
+                      contextOverlayEnabled ? 'button-primary' : 'button-secondary'
+                    }`}
+                    onClick={toggleContextOverlay}
+                    aria-pressed={contextOverlayEnabled}
+                    title="Toggle live contextual video information overlay"
+                  >
+                    <MessageSquareText size={13} />
+                    {contextOverlayEnabled ? 'Context: On' : 'Context: Off'}
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary va-btn-xs"
+                    onClick={toggleModalTrueFullscreen}
+                    title="Open true OS fullscreen while keeping the contextual overlay active"
+                  >
+                    <Maximize2 size={13} /> Fullscreen
+                  </button>
+                  <button
+                    type="button"
                     className="icon-button"
                     onClick={() => setExpandedPane(null)}
                     aria-label="Close expanded viewer"
@@ -3497,38 +4235,82 @@ export default function VideoAnalysis() {
                 </div>
               </div>
 
-              <div
-                ref={modalViewportRef}
-                className="analysis-media-modal-stage va-modal-scroll-stage"
-                onMouseDown={beginDragPan}
-                onMouseMove={moveDragPan}
-                onMouseUp={endDragPan}
-                onMouseLeave={endDragPan}
-              >
-                {expandedPane === 'dual' ? (
-                  <div className="va-modal-dual-canvas">
-                    <video
-                      src={api.analysisSourceVideoUrl(selectedJob.id)}
-                      controls
-                      playsInline
-                      style={{
-                        width: `${modalMediaSize.width}px`,
-                        height: `${modalMediaSize.height}px`,
-                      }}
-                      className="va-sized-media"
-                    />
-                    {selectedJob.annotated_video_available ? (
+              <div ref={modalOverlayHostRef} className="va-stage-overlay-host">
+                <div
+                  ref={modalViewportRef}
+                  className="analysis-media-modal-stage va-modal-scroll-stage"
+                  onMouseDown={beginDragPan}
+                  onMouseMove={moveDragPan}
+                  onMouseUp={endDragPan}
+                  onMouseLeave={endDragPan}
+                >
+                  {expandedPane === 'dual' ? (
+                    <div className="va-modal-dual-canvas">
                       <video
-                        src={api.analysisAnnotatedVideoUrl(selectedJob.id)}
+                        src={api.analysisSourceVideoUrl(selectedJob.id)}
                         controls
                         playsInline
+                        onTimeUpdate={(ev) => setModalCurrentTime(ev.currentTarget.currentTime)}
                         style={{
                           width: `${modalMediaSize.width}px`,
                           height: `${modalMediaSize.height}px`,
                         }}
                         className="va-sized-media"
                       />
-                    ) : (
+                      {selectedJob.annotated_video_available ? (
+                        <video
+                          src={api.analysisAnnotatedVideoUrl(selectedJob.id)}
+                          controls
+                          playsInline
+                          onTimeUpdate={(ev) => setModalCurrentTime(ev.currentTarget.currentTime)}
+                          style={{
+                            width: `${modalMediaSize.width}px`,
+                            height: `${modalMediaSize.height}px`,
+                          }}
+                          className="va-sized-media"
+                        />
+                      ) : (
+                        <img
+                          src={api.analysisPreviewUrl(selectedJob.id, previewNonce)}
+                          alt="Expanded live AI detection stream"
+                          style={{
+                            width: `${modalMediaSize.width}px`,
+                            height: `${modalMediaSize.height}px`,
+                          }}
+                          className="va-sized-media"
+                        />
+                      )}
+                    </div>
+                  ) : expandedPane === 'original' ? (
+                    <div className="va-video-scroll-canvas">
+                      <video
+                        src={api.analysisSourceVideoUrl(selectedJob.id)}
+                        controls
+                        playsInline
+                        onTimeUpdate={(ev) => setModalCurrentTime(ev.currentTarget.currentTime)}
+                        style={{
+                          width: `${modalMediaSize.width}px`,
+                          height: `${modalMediaSize.height}px`,
+                        }}
+                        className="va-sized-media"
+                      />
+                    </div>
+                  ) : selectedJob.annotated_video_available ? (
+                    <div className="va-video-scroll-canvas">
+                      <video
+                        src={api.analysisAnnotatedVideoUrl(selectedJob.id)}
+                        controls
+                        playsInline
+                        onTimeUpdate={(ev) => setModalCurrentTime(ev.currentTarget.currentTime)}
+                        style={{
+                          width: `${modalMediaSize.width}px`,
+                          height: `${modalMediaSize.height}px`,
+                        }}
+                        className="va-sized-media"
+                      />
+                    </div>
+                  ) : (
+                    <div className="va-video-scroll-canvas">
                       <img
                         src={api.analysisPreviewUrl(selectedJob.id, previewNonce)}
                         alt="Expanded live AI detection stream"
@@ -3538,46 +4320,26 @@ export default function VideoAnalysis() {
                         }}
                         className="va-sized-media"
                       />
-                    )}
-                  </div>
-                ) : expandedPane === 'original' ? (
-                  <div className="va-video-scroll-canvas">
-                    <video
-                      src={api.analysisSourceVideoUrl(selectedJob.id)}
-                      controls
-                      playsInline
-                      style={{
-                        width: `${modalMediaSize.width}px`,
-                        height: `${modalMediaSize.height}px`,
-                      }}
-                      className="va-sized-media"
-                    />
-                  </div>
-                ) : selectedJob.annotated_video_available ? (
-                  <div className="va-video-scroll-canvas">
-                    <video
-                      src={api.analysisAnnotatedVideoUrl(selectedJob.id)}
-                      controls
-                      playsInline
-                      style={{
-                        width: `${modalMediaSize.width}px`,
-                        height: `${modalMediaSize.height}px`,
-                      }}
-                      className="va-sized-media"
-                    />
-                  </div>
-                ) : (
-                  <div className="va-video-scroll-canvas">
-                    <img
-                      src={api.analysisPreviewUrl(selectedJob.id, previewNonce)}
-                      alt="Expanded live AI detection stream"
-                      style={{
-                        width: `${modalMediaSize.width}px`,
-                        height: `${modalMediaSize.height}px`,
-                      }}
-                      className="va-sized-media"
-                    />
-                  </div>
+                    </div>
+                  )}
+                </div>
+
+                {selectedTerminal && (
+                  <ContextualVideoOverlay
+                    enabled={contextOverlayEnabled}
+                    feed={contextFeed}
+                    loading={contextFeedLoading}
+                    currentTime={modalCurrentTime}
+                    videoWidth={expandedPane === 'dual' ? modalMediaSize.width * 2 : assessedDims.width}
+                    videoHeight={expandedPane === 'dual' ? modalMediaSize.height : assessedDims.height}
+                    stageWidth={modalStageSize.width}
+                    stageHeight={modalStageSize.height}
+                    renderedVideoWidth={
+                      expandedPane === 'dual' ? modalMediaSize.width * 2 + 12 : modalMediaSize.width
+                    }
+                    bottomClearancePx={62}
+                    compact={false}
+                  />
                 )}
               </div>
             </section>

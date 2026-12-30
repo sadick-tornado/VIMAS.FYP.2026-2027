@@ -15,19 +15,31 @@ import app.database.models  # noqa: F401
 
 config = context.config
 
-# Use the configured application database URL rather than relying on a
-# potentially stale connection string in alembic.ini.
-#
-# Percent characters must be escaped when placing the URL in ConfigParser.
-database_url = settings.database_url.replace("%", "%%")
 
+def _resolve_database_url() -> str:
+    """Resolve database URL from explicit Alembic option or runtime settings (never hardcoded)."""
+    configured = (config.get_main_option("sqlalchemy.url") or "").strip()
+    if configured:
+        return configured
+    resolved = (settings.database_url or "").strip()
+    if not resolved:
+        raise RuntimeError(
+            "DATABASE_URL is not configured. Set DATABASE_URL in the environment or .env "
+            "before running Alembic migrations."
+        )
+    return resolved
+
+
+database_url = _resolve_database_url()
+
+# Percent characters must be escaped when placing the URL in ConfigParser.
 config.set_main_option(
     "sqlalchemy.url",
-    database_url,
+    database_url.replace("%", "%%"),
 )
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
 target_metadata = Base.metadata
@@ -37,7 +49,7 @@ def run_migrations_offline() -> None:
     """Run migrations without creating a live database connection."""
 
     context.configure(
-        url=settings.database_url,
+        url=database_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={

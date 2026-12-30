@@ -6,6 +6,7 @@ import types
 import numpy as np
 import pytest
 
+from app.core.config import settings
 from app.services.ai import (
     Detection,
     DetectionModel,
@@ -49,6 +50,8 @@ class _FakeYOLO:
 
 
 def _install_fake_ultralytics(monkeypatch, factory):
+    # Unit-test stub .pt files contain plain bytes with a mocked Ultralytics loader (SEC-005).
+    monkeypatch.setattr(settings, "allow_unsafe_pytorch_pickle", True)
     fake_module = types.ModuleType("ultralytics")
     fake_module.YOLO = factory
     monkeypatch.setitem(sys.modules, "ultralytics", fake_module)

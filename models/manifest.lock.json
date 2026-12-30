@@ -1,0 +1,98 @@
+{
+  "schema_version": "vimas.models.manifest.lock.v1",
+  "generated_at": "2026-12-28T06:30:00+00:00",
+  "policy": {
+    "default_allow_unsafe_pytorch_pickle": false,
+    "default_allow_runtime_model_downloads": false,
+    "notes": "Cryptographic SHA-256 pin lockfile for bundled and cached VIMAS AI artefacts (VIMAS-AUD-SEC-005). Any unpinned .pt pickle file is refused when ALLOW_UNSAFE_PYTORCH_PICKLE=false; bundled yolo26n.pt is pinned here with mandatory static opcode scanning pending Phase 3 ONNX export."
+  },
+  "artifacts": {
+    "yolo26n.pt": {
+      "relative_path": "models/weights/yolo26n.pt",
+      "role": "general",
+      "format": "pt",
+      "size_bytes": 5544453,
+      "sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef",
+      "pickle_allowed_by_manifest": true,
+      "pending_onnx_migration": true
+    },
+    "fire_smoke_yolo26n_fp32_640.onnx": {
+      "relative_path": "models/weights/fire_smoke_yolo26n_fp32_640.onnx",
+      "role": "fire_smoke",
+      "format": "onnx",
+      "size_bytes": 9853307,
+      "sha256": "b9c6421f5666ce9f1664dc1d304f47d3be859552df87332226b99baa9deeffa9"
+    },
+    "vehicle-attributes-recognition-barrier-0039.xml": {
+      "relative_path": "models/weights/vehicle_intelligence/openvino_vehicle_attributes/vehicle-attributes-recognition-barrier-0039.xml",
+      "role": "vehicle_attributes",
+      "format": "openvino_ir",
+      "size_bytes": 34467,
+      "sha256": "235ecf95c739b18fd462b6021c19b73e5b27a192af196e6414e530e74de2853b"
+    },
+    "vehicle-attributes-recognition-barrier-0039.bin": {
+      "relative_path": "models/weights/vehicle_intelligence/openvino_vehicle_attributes/vehicle-attributes-recognition-barrier-0039.bin",
+      "role": "vehicle_attributes",
+      "format": "openvino_ir",
+      "size_bytes": 2504020,
+      "sha256": "2505925341d19d2bd9909a29a7e3c1adcb2195ba120cb45f19dd859af74896da"
+    },
+    "vehicledino_dinov2_int8.onnx": {
+      "relative_path": "models/weights/vehicle_intelligence/vehicledino/vehicledino_dinov2_int8.onnx",
+      "role": "vehicle_make_model",
+      "format": "onnx",
+      "experimental": true,
+      "size_bytes": 145542519,
+      "sha256": "c8ad401d0fe1f319ab59a12ad0033ac932741823dc732ab461c73d614467870c"
+    },
+    "vehicledino_makes.json": {
+      "relative_path": "models/weights/vehicle_intelligence/vehicledino/vehicledino_makes.json",
+      "role": "vehicle_make_model",
+      "format": "json",
+      "size_bytes": 2089,
+      "sha256": "135139a337cc658c2e9ae91760146dcec94f26fc73cacd6d72cd21cd73652bfa"
+    },
+    "vehicledino_models.json": {
+      "relative_path": "models/weights/vehicle_intelligence/vehicledino/vehicledino_models.json",
+      "role": "vehicle_make_model",
+      "format": "json",
+      "size_bytes": 31394,
+      "sha256": "57b890932388c5b56f5004cdd7c833ec94e583cb62a9b5fb0b8abd0c56260b44"
+    },
+    "yolo-v9-t-384-license-plates-end2end.onnx": {
+      "cache_path": "open-image-models/yolo-v9-t-384-license-plate-end2end/yolo-v9-t-384-license-plates-end2end.onnx",
+      "role": "anpr_detector",
+      "format": "onnx",
+      "size_bytes": 7771218,
+      "sha256": "888397b96d761c89db40bc9c305838e8652660f5e282c2cadebbe8d2951a77a8"
+    },
+    "cct_s_v2_global.onnx": {
+      "cache_path": "fast-plate-ocr/cct-s-v2-global-model/cct_s_v2_global.onnx",
+      "role": "anpr_ocr",
+      "format": "onnx",
+      "size_bytes": 5262230,
+      "sha256": "384bbbd2cea3ef54761d3df70822ef3a349ee1a112aeafddbe0e3ba06bc6e47b"
+    },
+    "cct_s_v2_global_plate_config.yaml": {
+      "cache_path": "fast-plate-ocr/cct-s-v2-global-model/cct_s_v2_global_plate_config.yaml",
+      "role": "anpr_ocr_config",
+      "format": "yaml",
+      "size_bytes": 1725,
+      "sha256": "0335c74a305173bb6f393efed0fde03cadeaa0b649ed8e19f431016d8232d0a6"
+    },
+    "cct_xs_v2_global.onnx": {
+      "cache_path": "fast-plate-ocr/cct-xs-v2-global-model/cct_xs_v2_global.onnx",
+      "role": "anpr_ocr",
+      "format": "onnx",
+      "size_bytes": 3344292,
+      "sha256": "8031afb5fdc6b4d80462c9d542f1284ebd2cfddf5dbacd62609848d7e2855f44"
+    },
+    "cct_xs_v2_global_plate_config.yaml": {
+      "cache_path": "fast-plate-ocr/cct-xs-v2-global-model/cct_xs_v2_global_plate_config.yaml",
+      "role": "anpr_ocr_config",
+      "format": "yaml",
+      "size_bytes": 1725,
+      "sha256": "0335c74a305173bb6f393efed0fde03cadeaa0b649ed8e19f431016d8232d0a6"
+    }
+  }
+}

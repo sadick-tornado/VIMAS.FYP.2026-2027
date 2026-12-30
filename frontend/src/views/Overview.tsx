@@ -12,6 +12,7 @@ import {
   CircleAlert,
   Cpu,
   Database,
+  LayoutDashboard,
   Radio,
   RefreshCw,
   ShieldCheck,
@@ -31,9 +32,11 @@ import {
   EmptyState,
   LoadingIndicator,
   Notice,
-  PageTitle,
+  SecondaryHeader,
   StatusBadge,
+  type SubTab,
 } from '../components/ui';
+import { useUiMode } from '../components/Disclosure';
 
 // --------------------------------------------------
 // Helpers
@@ -153,10 +156,16 @@ function eventTone(
 
 export default function Overview({
   onNavigate,
+  userName,
+  userRole,
+  isLanding = false,
 }: {
   onNavigate: (
     page: 'live' | 'cameras' | 'events' | 'analysis'
   ) => void;
+  userName?: string;
+  userRole?: string;
+  isLanding?: boolean;
 }) {
 
   const [health, setHealth] = useState<JsonRecord | null>(null);
@@ -177,8 +186,9 @@ export default function Overview({
     setBusy(true);
     setError('');
 
+    const isAdminUser = userRole === 'admin';
     const results = await Promise.allSettled([
-      api.systemHealth(),
+      isAdminUser ? api.systemHealth() : Promise.resolve(null),
       api.cameras(),
       api.events(),
     ]);
@@ -221,7 +231,7 @@ export default function Overview({
     }
 
     setBusy(false);
-  }, []);
+  }, [userRole]);
 
   useEffect(() => {
     void load();
@@ -306,6 +316,20 @@ export default function Overview({
 
   const recentEvents = events?.slice(0, 5) ?? [];
 
+  const { advancedMode } = useUiMode();
+
+  type OverviewTab = 'dashboard' | 'events' | 'system';
+  const [activeTab, setActiveTab] = useState<OverviewTab>('dashboard');
+
+  const overviewTabs: SubTab<OverviewTab>[] = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'events', label: 'Recent Events', icon: CircleAlert, badge: recentEvents.length || undefined },
+    ...(advancedMode ? [{ id: 'system' as const, label: 'System & Hardware', icon: Cpu }] : []),
+  ];
+
+  const effectiveTab: OverviewTab =
+    activeTab === 'system' && !advancedMode ? 'dashboard' : activeTab;
+
   // ------------------------------------------------
   // Dashboard
   // ------------------------------------------------
@@ -313,26 +337,22 @@ export default function Overview({
   return (
     <div className="view">
 
-      {/* ============================================
-          PAGE HEADING
-          ============================================ */}
-
-      <PageTitle
-        eyebrow="VIMAS CONTROL CENTER"
-        title="Overview"
-        subtitle="Your local video intelligence workspace at a glance."
+      {/* Secondary TopBar with Sub-Tabs & Actions */}
+      <SecondaryHeader<OverviewTab>
+        tabs={overviewTabs}
+        activeTab={effectiveTab}
+        onTabChange={setActiveTab}
         actions={
           <button
             type="button"
-            className="button button-secondary"
+            className="button button-secondary button-sm"
             onClick={() => void load()}
             disabled={busy}
           >
             <RefreshCw
-              size={15}
+              size={14}
               className={busy ? 'spin' : ''}
             />
-
             Refresh
           </button>
         }
@@ -350,277 +370,223 @@ export default function Overview({
         </Notice>
       )}
 
-      {/* ============================================
-          DASHBOARD INTRODUCTION
-          ============================================ */}
+      {/* TAB 1: DASHBOARD INTRO & METRICS */}
+      {effectiveTab === 'dashboard' && (
+        <div className={`overview-landing-stack ${isLanding ? 'is-landing' : ''}`}>
+          <section className="panel dashboard-intro overview-hero-animate">
+            <div className="dashboard-intro-content">
+              <div className="dashboard-intro-copy">
+                <div className="overview-greeting-row">
+                  <div className="eyebrow">
+                    LOCAL VIDEO INTELLIGENCE
+                  </div>
+                  {userName && (
+                    <span className="overview-welcome-pill">
+                      <span className="overview-welcome-dot" aria-hidden="true" />
+                      Welcome, {userName}
+                    </span>
+                  )}
+                </div>
 
-      <section className="panel dashboard-intro">
+                <h2>
+                  Monitor your environment.
+                  <span> Understand what is happening.</span>
+                </h2>
 
-        <div className="dashboard-intro-content">
+                <p>
+                  Manage video sources, inspect monitoring activity,
+                  configure detection resources, and analyze video
+                  through your local VIMAS system.
+                </p>
 
-          <div className="dashboard-intro-copy">
+                <div className="dashboard-intro-actions">
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => onNavigate('live')}
+                  >
+                    <Radio size={16} />
+                    Open live monitor
+                    <ArrowRight size={14} />
+                  </button>
 
-            <div className="eyebrow">
-              LOCAL VIDEO INTELLIGENCE
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => onNavigate('cameras')}
+                  >
+                    <Camera size={15} />
+                    Manage cameras
+                  </button>
+                </div>
+              </div>
+
+              <div className="dashboard-intro-visual">
+                <div className="dashboard-orbit dashboard-orbit-one" />
+                <div className="dashboard-orbit dashboard-orbit-two" />
+
+                <div className="dashboard-center-icon">
+                  <ShieldCheck size={37} />
+                </div>
+
+                <span className="dashboard-orbit-dot dot-one" />
+                <span className="dashboard-orbit-dot dot-two" />
+                <span className="dashboard-orbit-dot dot-three" />
+              </div>
             </div>
 
-            <h2>
-              Monitor your environment.
-              <span> Understand what is happening.</span>
-            </h2>
+            <div className="dashboard-intro-footer">
+              <span>
+                <Database size={13} />
+                Local-first architecture
+              </span>
 
-            <p>
-              Manage video sources, inspect monitoring activity,
-              configure detection resources, and analyze video
-              through your local VIMAS system.
-            </p>
+              <span>
+                <Activity size={13} />
+                Backend-driven data
+              </span>
 
-            <div className="dashboard-intro-actions">
-
-              <button
-                type="button"
-                className="button button-primary"
-                onClick={() => onNavigate('live')}
-              >
-                <Radio size={16} />
-                Open live monitor
-                <ArrowRight size={14} />
-              </button>
-
-              <button
-                type="button"
-                className="button button-secondary"
-                onClick={() => onNavigate('cameras')}
-              >
-                <Camera size={15} />
-                Manage cameras
-              </button>
-
+              <span>
+                <Cpu size={13} />
+                Video intelligence workspace
+              </span>
             </div>
+          </section>
 
-          </div>
+          <section className="metric-grid overview-metrics-stagger">
+            {/* Health */}
+            <article className="metric-card">
+              <div className="metric-label">
+                System health
+                <span className="metric-icon purple">
+                  <Activity size={18} />
+                </span>
+              </div>
 
-          <div className="dashboard-intro-visual">
+              <div className="metric-value metric-status">
+                {health === null ? (
+                  busy ? (
+                    <LoadingIndicator
+                      size="small"
+                      label="Checking"
+                    />
+                  ) : (
+                    'Unavailable'
+                  )
+                ) : (
+                  <>
+                    <span
+                      className={`health-led ${
+                        systemTone === 'good'
+                          ? 'led-good'
+                          : 'led-neutral'
+                      }`}
+                    />
+                    {systemLabel}
+                  </>
+                )}
+              </div>
 
-            <div className="dashboard-orbit dashboard-orbit-one" />
+              <div className="metric-foot">
+                {health === null
+                  ? 'No health response received'
+                  : 'Reported by system health endpoint'}
+              </div>
+            </article>
 
-            <div className="dashboard-orbit dashboard-orbit-two" />
+            {/* Cameras */}
+            <article className="metric-card">
+              <div className="metric-label">
+                Configured cameras
+                <span className="metric-icon blue">
+                  <Camera size={18} />
+                </span>
+              </div>
 
-            <div className="dashboard-center-icon">
-              <ShieldCheck size={37} />
-            </div>
+              <div className="metric-value">
+                {cameraCount === undefined
+                  ? busy
+                    ? '…'
+                    : '—'
+                  : cameraCount}
+              </div>
 
-            <span className="dashboard-orbit-dot dot-one" />
-            <span className="dashboard-orbit-dot dot-two" />
-            <span className="dashboard-orbit-dot dot-three" />
+              <div className="metric-foot">
+                {cameraCount === undefined
+                  ? 'Camera inventory unavailable'
+                  : 'Configured video sources'}
+              </div>
+            </article>
 
-          </div>
+            {/* Events */}
+            <article className="metric-card">
+              <div className="metric-label">
+                Events returned
+                <span className="metric-icon amber">
+                  <CircleAlert size={18} />
+                </span>
+              </div>
 
+              <div className="metric-value">
+                {eventCount === undefined
+                  ? busy
+                    ? '…'
+                    : '—'
+                  : eventCount}
+              </div>
+
+              <div className="metric-foot">
+                {eventCount === undefined
+                  ? 'Event feed unavailable'
+                  : 'Records returned by events endpoint'}
+              </div>
+            </article>
+
+            {/* Monitoring */}
+            <article className="metric-card">
+              <div className="metric-label">
+                Monitoring
+                <span className="metric-icon green">
+                  <Radio size={18} />
+                </span>
+              </div>
+
+              <div className="metric-value metric-status">
+                <StatusBadge tone="neutral">
+                  Not queried
+                </StatusBadge>
+              </div>
+
+              <div className="metric-foot">
+                Use Live Monitor to start or stop
+              </div>
+            </article>
+          </section>
         </div>
+      )}
 
-        <div className="dashboard-intro-footer">
-
-          <span>
-            <Database size={13} />
-            Local-first architecture
-          </span>
-
-          <span>
-            <Activity size={13} />
-            Backend-driven data
-          </span>
-
-          <span>
-            <Cpu size={13} />
-            Video intelligence workspace
-          </span>
-
-        </div>
-
-      </section>
-
-      {/* ============================================
-          SYSTEM METRICS
-          ============================================ */}
-
-      <section className="metric-grid">
-
-        {/* Health */}
-        <article className="metric-card">
-
-          <div className="metric-label">
-            System health
-
-            <span className="metric-icon purple">
-              <Activity size={18} />
-            </span>
-          </div>
-
-          <div className="metric-value metric-status">
-
-            {health === null ? (
-
-              busy ? (
-                <LoadingIndicator
-                  size="small"
-                  label="Checking"
-                />
-              ) : (
-                'Unavailable'
-              )
-
-            ) : (
-              <>
-                <span
-                  className={`health-led ${
-                    systemTone === 'good'
-                      ? 'led-good'
-                      : 'led-neutral'
-                  }`}
-                />
-
-                {systemLabel}
-              </>
-            )}
-
-          </div>
-
-          <div className="metric-foot">
-            {health === null
-              ? 'No health response received'
-              : 'Reported by system health endpoint'}
-          </div>
-
-        </article>
-
-        {/* Cameras */}
-        <article className="metric-card">
-
-          <div className="metric-label">
-            Configured cameras
-
-            <span className="metric-icon blue">
-              <Camera size={18} />
-            </span>
-          </div>
-
-          <div className="metric-value">
-            {cameraCount === undefined
-              ? busy
-                ? '…'
-                : '—'
-              : cameraCount}
-          </div>
-
-          <div className="metric-foot">
-            {cameraCount === undefined
-              ? 'Camera inventory unavailable'
-              : 'Configured video sources'}
-          </div>
-
-        </article>
-
-        {/* Events */}
-        <article className="metric-card">
-
-          <div className="metric-label">
-            Events returned
-
-            <span className="metric-icon amber">
-              <CircleAlert size={18} />
-            </span>
-          </div>
-
-          <div className="metric-value">
-            {eventCount === undefined
-              ? busy
-                ? '…'
-                : '—'
-              : eventCount}
-          </div>
-
-          <div className="metric-foot">
-            {eventCount === undefined
-              ? 'Event feed unavailable'
-              : 'Records returned by events endpoint'}
-          </div>
-
-        </article>
-
-        {/* Monitoring */}
-        <article className="metric-card">
-
-          <div className="metric-label">
-            Monitoring
-
-            <span className="metric-icon green">
-              <Radio size={18} />
-            </span>
-          </div>
-
-          <div className="metric-value metric-status">
-            <StatusBadge tone="neutral">
-              Not queried
-            </StatusBadge>
-          </div>
-
-          <div className="metric-foot">
-            Use Live Monitor to start or stop
-          </div>
-
-        </article>
-
-      </section>
-
-      {/* ============================================
-          SYSTEM STATUS + QUICK ACTIONS
-          ============================================ */}
-
-      <section className="overview-main-grid">
-
-        {/* System status */}
+      {/* TAB 2: SYSTEM STATUS & GPU DETAILS */}
+      {effectiveTab === 'system' && (
         <article className="panel system-panel">
-
           <div className="panel-heading">
-
             <div>
               <h2>System status</h2>
-
-              <p>
-                Live host, resource, and service details
-              </p>
+              <p>Live host, resource, and service details</p>
             </div>
-
             <span className="panel-heading-icon">
               <Cpu size={18} />
             </span>
-
           </div>
 
           {health ? (
-
             <>
               <div className="health-details">
-
                 {systemDetails.map(({ label, value }) => (
-
-                  <div
-                    className="health-detail"
-                    key={label}
-                  >
-
-                    <span>
-                      {label}
-                    </span>
-
-                    <b>
-                      {value}
-                    </b>
-
+                  <div className="health-detail" key={label}>
+                    <span>{label}</span>
+                    <b>{value}</b>
                   </div>
-
                 ))}
-
               </div>
 
               <section className="gpu-details" aria-label="GPU information">
@@ -658,9 +624,7 @@ export default function Overview({
                 )}
               </section>
             </>
-
           ) : (
-
             <EmptyState
               icon={Cpu}
               title={
@@ -678,51 +642,37 @@ export default function Overview({
                     : error || 'The system health endpoint did not return usable data.'
               }
             />
-
           )}
-
         </article>
+      )}
 
-        {/* Quick actions */}
+      {/* TAB 3: QUICK ACTIONS (removed — sidebar already provides direct navigation) */}
+      {false && (
         <article className="panel quick-panel">
-
           <div className="panel-heading">
-
             <div>
               <h2>Quick actions</h2>
-
-              <p>
-                Navigate directly to your workspace
-              </p>
+              <p>Navigate directly to your workspace</p>
             </div>
-
             <span className="panel-heading-icon">
               <Zap size={18} />
             </span>
-
           </div>
 
           <div className="quick-list">
-
             <button
               type="button"
               className="quick-action"
               onClick={() => onNavigate('live')}
             >
-
               <span className="quick-icon q-purple">
                 <Radio size={18} />
               </span>
-
               <span>
                 <b>Open live monitor</b>
-                <small>
-                  Connect to the monitoring service
-                </small>
+                <small>Connect to the monitoring service</small>
               </span>
-
               <ArrowRight size={17} />
-
             </button>
 
             <button
@@ -730,20 +680,14 @@ export default function Overview({
               className="quick-action"
               onClick={() => onNavigate('cameras')}
             >
-
               <span className="quick-icon q-blue">
                 <Camera size={18} />
               </span>
-
               <span>
                 <b>Manage cameras</b>
-                <small>
-                  Configure video sources
-                </small>
+                <small>Configure video sources</small>
               </span>
-
               <ArrowRight size={17} />
-
             </button>
 
             <button
@@ -751,163 +695,107 @@ export default function Overview({
               className="quick-action"
               onClick={() => onNavigate('analysis')}
             >
-
               <span className="quick-icon q-amber">
                 <Video size={18} />
               </span>
-
               <span>
                 <b>Analyze a video</b>
-                <small>
-                  Submit a file for analysis
-                </small>
+                <small>Submit a file for analysis</small>
               </span>
-
               <ArrowRight size={17} />
-
             </button>
-
           </div>
-
         </article>
+      )}
 
-      </section>
+      {/* TAB 4: RECENT EVENTS */}
+      {effectiveTab === 'events' && (
+        <section className="panel events-panel">
+          <div className="panel-heading">
+            <div>
+              <h2>Recent events</h2>
+              <p>Latest records returned by the backend</p>
+            </div>
 
-      {/* ============================================
-          RECENT EVENTS
-          ============================================ */}
-
-      <section className="panel events-panel">
-
-        <div className="panel-heading">
-
-          <div>
-            <h2>Recent events</h2>
-
-            <p>
-              Latest records returned by the backend
-            </p>
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => onNavigate('events')}
+            >
+              View all
+              <ArrowRight size={15} />
+            </button>
           </div>
 
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => onNavigate('events')}
-          >
-            View all
-            <ArrowRight size={15} />
-          </button>
-
-        </div>
-
-        {recentEvents.length > 0 ? (
-
-          <div className="table-wrap">
-
-            <table>
-
-              <thead>
-                <tr>
-                  <th>Event</th>
-                  <th>Camera</th>
-                  <th>Time</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-
-              <tbody>
-
-                {recentEvents.map((event, index) => {
-
-                  const timestamp =
-                    event.timestamp || event.created_at;
-
-                  return (
-                    <tr
-                      key={String(event.id ?? index)}
-                    >
-
-                      <td>
-                        <b>
-                          {event.title ||
-                            event.type ||
-                            'Untitled event'}
-                        </b>
-
-                        <small className="cell-sub">
-                          {event.description ||
-                            `ID ${event.id}`}
-                        </small>
-                      </td>
-
-                      <td>
-                        {event.camera_name ||
-                          (event.camera_id != null
-                            ? `Camera ${event.camera_id}`
-                            : '—')}
-                      </td>
-
-                      <td>
-                        {timestamp
-                          ? new Date(
-                              String(timestamp)
-                            ).toLocaleString()
-                          : '—'}
-                      </td>
-
-                      <td>
-                        <StatusBadge
-                          tone={eventTone(event.status)}
-                        >
-                          {event.status || 'Unknown'}
-                        </StatusBadge>
-                      </td>
-
-                    </tr>
-                  );
-
-                })}
-
-              </tbody>
-
-            </table>
-
-          </div>
-
-        ) : (
-
-          <EmptyState
-            icon={Activity}
-            title={
-              events === null
-                ? 'Event feed unavailable'
-                : busy
-                  ? 'Loading events'
-                  : 'No events returned'
-            }
-            description={
-              events === null
-                ? 'Could not read the event feed from the backend.'
-                : busy
-                  ? 'Waiting for event records.'
-                  : 'The backend returned no event records.'
-            }
-            action={
-              events === null ? (
-                <button
-                  type="button"
-                  className="button button-secondary"
-                  onClick={() => void load()}
-                >
-                  Try again
-                </button>
-              ) : undefined
-            }
-          />
-
-        )}
-
-      </section>
+          {recentEvents.length > 0 ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Event</th>
+                    <th>Camera</th>
+                    <th>Time</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {recentEvents.map((event, index) => {
+                    const timestamp = event.timestamp || event.created_at;
+                    return (
+                      <tr key={String(event.id ?? index)}>
+                        <td>
+                          <b>{event.title || event.type || 'Untitled event'}</b>
+                          <small className="cell-sub">{event.description || `ID ${event.id}`}</small>
+                        </td>
+                        <td>
+                          {event.camera_name || (event.camera_id != null ? `Camera ${event.camera_id}` : '—')}
+                        </td>
+                        <td>
+                          {timestamp ? new Date(String(timestamp)).toLocaleString() : '—'}
+                        </td>
+                        <td>
+                          <StatusBadge tone={eventTone(event.status)}>
+                            {event.status || 'Unknown'}
+                          </StatusBadge>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyState
+              icon={Activity}
+              title={
+                events === null
+                  ? 'Event feed unavailable'
+                  : busy
+                    ? 'Loading events'
+                    : 'No events returned'
+              }
+              description={
+                events === null
+                  ? 'Could not read the event feed from the backend.'
+                  : busy
+                    ? 'Waiting for event records.'
+                    : 'The backend returned no event records.'
+              }
+              action={
+                events === null ? (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    onClick={() => void load()}
+                  >
+                    Try again
+                  </button>
+                ) : undefined
+              }
+            />
+          )}
+        </section>
+      )}
 
       {/* Dashboard footer information */}
       <div className="monitor-footnote">

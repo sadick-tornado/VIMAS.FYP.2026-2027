@@ -34,8 +34,10 @@ def _setup_mock_weights(monkeypatch, tmp_path: Path, class_map_by_name: dict[str
         (models_dir / filename).write_bytes(b"stub-weights")
 
     monkeypatch.setattr(settings, "models_dir", models_dir)
+    # Unit-test stub .pt files contain plain bytes, not real checkpoints (SEC-005).
+    monkeypatch.setattr(settings, "allow_unsafe_pytorch_pickle", True)
 
-    def fake_validate(path: Path) -> dict[str, str]:
+    def fake_validate(path: Path, expected_sha256: str | None = None) -> dict[str, str]:
         if not path.is_file():
             raise AssertionError(f"Expected weights file to exist: {path}")
         return class_map_by_name[path.name]

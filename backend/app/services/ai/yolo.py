@@ -12,6 +12,10 @@ import sys
 import threading
 from typing import Any
 
+from app.core.config import settings
+
+from .guard import guard_model_file
+from .offline_env import apply_offline_telemetry_env
 from .base import (
     BoundingBox,
     Detection,
@@ -38,7 +42,8 @@ class YOLODetectionModel(DetectionModel):
     def __init__(self, model_path: str | None = None, *, device: str = "cpu",
                  confidence_threshold: float = 0.25,
                  iou_threshold: float = 0.45,
-                 image_size: int | None = None) -> None:
+                 image_size: int | None = None,
+                 expected_sha256: str | None = None) -> None:
         self._validate_threshold("confidence_threshold", confidence_threshold)
         self._validate_threshold("iou_threshold", iou_threshold)
         if image_size is not None and (isinstance(image_size, bool) or not isinstance(image_size, int) or not 128 <= image_size <= 2048):
@@ -48,6 +53,7 @@ class YOLODetectionModel(DetectionModel):
         if model_path is not None and (not isinstance(model_path, str) or not model_path.strip()):
             raise ValueError("model_path must be a non-empty string when provided")
         self.model_path = model_path
+        self.expected_sha256 = expected_sha256
         self.device = device.strip()
         self.confidence_threshold = float(confidence_threshold)
         self.iou_threshold = float(iou_threshold)
@@ -132,6 +138,19 @@ class YOLODetectionModel(DetectionModel):
         if looks_like_explicit_path and not path_candidate.is_file():
             raise ModelLoadError(f"YOLO weights file does not exist: {path_candidate}")
 
+        # SEC-005: never let Ultralytics resolve a bare identifier to a network download unless explicitly enabled.
+        if not path_candidate.is_file() and not settings.allow_runtime_model_downloads:
+            raise ModelLoadError(
+                f"Model {selected_path!r} is not an existing local file; runtime model downloads are disabled "
+                "(ALLOW_RUNTIME_MODEL_DOWNLOADS=false)."
+            )
+        # SEC-005: pinned SHA-256 + (for pickle artefacts) static opcode scan BEFORE any ML library opens the file.
+        if path_candidate.is_file():
+            guard_model_file(path_candidate, self.expected_sha256)
+
+        # PRV-004: disable Ultralytics/OpenVINO/HF telemetry & runtime downloads before importing ML runtimes.
+        apply_offline_telemetry_env(allow_downloads=settings.allow_runtime_model_downloads)
+
         is_onnx = selected_path.lower().endswith(".onnx")
         static_imgsz: int | None = None
         if is_onnx:
@@ -191,6 +210,7 @@ class YOLODetectionModel(DetectionModel):
                     str(path_candidate),
                     confidence_threshold=self.confidence_threshold,
                     iou_threshold=self.iou_threshold,
+                    expected_sha256=self.expected_sha256,
                 )
                 meta = onnx_session.load(str(path_candidate))
                 names = self._normalize_names(meta.get("classes"))
@@ -238,6 +258,7 @@ class YOLODetectionModel(DetectionModel):
                 confidence_threshold=self.confidence_threshold,
                 iou_threshold=self.iou_threshold,
                 image_size=self.image_size or 640,
+                expected_sha256=self.expected_sha256,
             )
             meta = pt_session.load(str(path_candidate))
             names = self._normalize_names(meta.get("classes"))
