@@ -316,6 +316,7 @@ class AnalysisManager:
     def working_video_candidates(cls, job: AnalysisJob) -> list[Path]:
         managed_dir = cls.managed_output_dir()
         return [
+            managed_dir / f"{job.id}_working.mkv",
             managed_dir / f"{job.id}_working.mp4",
             managed_dir / f"{job.id}_working.avi",
             managed_dir / f"{job.id}_working.webm",
@@ -1527,12 +1528,65 @@ class AnalysisManager:
                 safe_to_unlink.append((domain, rel_key))
         return safe_to_unlink
 
+    @classmethod
+    def _enqueue_job_files_for_deletion(
+        cls,
+        db: Any,
+        job: AnalysisJob,
+        *,
+        remove_source: bool,
+        evidence_keys: list[tuple[str, str]],
+        reason: str = "analysis_job_deleted",
+    ) -> int:
+        """Record all job-owned managed artifacts in ``file_deletion_outbox`` inside ``db``'s transaction."""
+        from app.services.storage_outbox import (
+            enqueue_file_deletion,
+            enqueue_managed_path_deletion,
+        )
+
+        enqueued = 0
+        candidates = [
+            *cls.output_video_candidates(job),
+            *cls.working_video_candidates(job),
+            cls.results_json_path(job),
+            cls.source_preview_cache_path(job),
+        ]
+        if remove_source and job.source_type != "dataset_import":
+            for src_str in {job.path, job.original_video_path, job.effective_processing_path}:
+                if src_str:
+                    candidates.append(Path(src_str))
+
+        seen_paths: set[str] = set()
+        for candidate in candidates:
+            try:
+                resolved = candidate.expanduser().resolve()
+            except OSError:
+                continue
+            key_str = str(resolved)
+            if key_str in seen_paths or not resolved.is_file():
+                continue
+            seen_paths.add(key_str)
+            if enqueue_managed_path_deletion(db, resolved, reason=reason) is not None:
+                enqueued += 1
+
+        for domain, rel_key in dict.fromkeys(evidence_keys):
+            if domain == "storage" and rel_key:
+                if enqueue_file_deletion(
+                    db,
+                    storage_domain=domain,
+                    storage_key=rel_key,
+                    reason=reason,
+                ) is not None:
+                    enqueued += 1
+        return enqueued
+
     def delete_job(
         self,
         job_id: str,
         owner_id: str,
     ) -> bool:
-        evidence_keys_to_unlink: list[tuple[str, str]] = []
+        from app.services.storage_outbox import drain_file_deletion_outbox
+
         with self._session_factory() as db:
             record = db.get(VideoAnalysisJob, job_id)
             if record is None or str(record.user_id) != str(owner_id):
@@ -1557,6 +1611,13 @@ class AnalysisManager:
                 )
                 is not None
             )
+            self._enqueue_job_files_for_deletion(
+                db,
+                job,
+                remove_source=not another_job_uses_source,
+                evidence_keys=evidence_keys_to_unlink,
+                reason="analysis_job_deleted",
+            )
             db.commit()
 
         with self._queue_cond:
@@ -1565,12 +1626,12 @@ class AnalysisManager:
             self._jobs.pop(job_id, None)
             self._recompute_queue_positions_locked()
 
-        self._remove_job_files(job, remove_source=not another_job_uses_source)
-        self._unlink_managed_evidence_keys(evidence_keys_to_unlink)
+        drain_file_deletion_outbox(session_factory=self._session_factory)
         return True
 
     def delete_for_user(self, owner_id: str) -> int:
-        evidence_keys_to_unlink: list[tuple[str, str]] = []
+        from app.services.storage_outbox import drain_file_deletion_outbox
+
         with self._session_factory() as db:
             records = list(
                 db.scalars(
@@ -1583,10 +1644,12 @@ class AnalysisManager:
                     "All active or queued analysis jobs must finish or be cancelled before clearing history."
                 )
 
-            jobs = [self._job_from_record(r) for r in records]
+            jobs_with_keys: list[tuple[AnalysisJob, list[tuple[str, str]]]] = []
             source_paths = {str(r.video_path) for r in records}
             for r in records:
-                evidence_keys_to_unlink.extend(self._cleanup_job_derived_records(db, r))
+                job_obj = self._job_from_record(r)
+                keys = self._cleanup_job_derived_records(db, r)
+                jobs_with_keys.append((job_obj, keys))
                 db.delete(r)
             db.flush()
 
@@ -1599,19 +1662,22 @@ class AnalysisManager:
                         )
                     )
                 )
+            for job_obj, keys in jobs_with_keys:
+                self._enqueue_job_files_for_deletion(
+                    db,
+                    job_obj,
+                    remove_source=str(job_obj.path) not in remaining_paths,
+                    evidence_keys=keys,
+                    reason="user_analysis_history_cleared",
+                )
             db.commit()
 
         with self._lock:
-            for job in jobs:
-                self._jobs.pop(job.id, None)
+            for job_obj, _ in jobs_with_keys:
+                self._jobs.pop(job_obj.id, None)
 
-        for job in jobs:
-            self._remove_job_files(
-                job,
-                remove_source=str(job.path) not in remaining_paths,
-            )
-        self._unlink_managed_evidence_keys(evidence_keys_to_unlink)
-        return len(jobs)
+        drain_file_deletion_outbox(session_factory=self._session_factory)
+        return len(jobs_with_keys)
 
     # ------------------------------------------------------------------
     # Live MJPEG preview stream

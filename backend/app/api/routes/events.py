@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import current_user
@@ -16,7 +17,7 @@ from app.core.config import settings
 from app.core.permissions import require_permission
 from app.core.tenancy import assert_site_access
 from app.services.auth_sessions import authenticate_media_request
-from app.database.models import AuditLog, Event, User
+from app.database.models import AuditLog, Event, EvidenceAsset, User
 from app.database.session import get_db
 from app.services.observations.authorization import (
     assert_event_visible,
@@ -310,4 +311,65 @@ def evidence(
     root = settings.storage_dir.resolve()
     if root not in path.parents or not path.is_file():
         raise HTTPException(404, "Evidence file not found")
-    return FileResponse(path)
+
+    from app.services.observations.integrity import (
+        INTEGRITY_UNVERIFIED,
+        EvidenceTamperError,
+        build_integrity_headers,
+        compute_file_sha256,
+        verify_evidence_asset_integrity,
+    )
+
+    rel_key = path.relative_to(root).as_posix()
+    asset = db.scalar(
+        select(EvidenceAsset)
+        .where(
+            EvidenceAsset.event_id == e.id,
+            EvidenceAsset.storage_domain == "storage",
+            EvidenceAsset.storage_key == rel_key,
+        )
+        .limit(1)
+    )
+    if asset is None:
+        asset = db.scalar(
+            select(EvidenceAsset)
+            .where(
+                EvidenceAsset.storage_domain == "storage",
+                EvidenceAsset.storage_key == rel_key,
+            )
+            .limit(1)
+        )
+
+    if asset is not None:
+        try:
+            verified_sha = verify_evidence_asset_integrity(
+                db,
+                asset,
+                path,
+                actor=user,
+                verify_always=True,
+            )
+        except EvidenceTamperError as exc:
+            raise HTTPException(
+                409,
+                "Evidence integrity verification failed: on-disk SHA-256 mismatch detected and logged.",
+            ) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Evidence file not found") from exc
+        db.commit()
+        headers = {
+            "Cache-Control": "private, no-store",
+            **build_integrity_headers(asset, sha256=verified_sha),
+        }
+    else:
+        digest, _ = compute_file_sha256(path)
+        headers = {
+            "Cache-Control": "private, no-store",
+            **build_integrity_headers(
+                None,
+                sha256=digest,
+                integrity_status=INTEGRITY_UNVERIFIED,
+            ),
+        }
+
+    return FileResponse(path, headers=headers)

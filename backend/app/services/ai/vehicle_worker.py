@@ -49,6 +49,24 @@ def _bootstrap_offline_env() -> None:
 
 _bootstrap_offline_env()
 
+
+def _load_vehicledino_postprocess():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "vimas_vehicledino_postprocess",
+        Path(__file__).resolve().parent / "vehicledino_postprocess.py",
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load vehicledino_postprocess.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_dino_pp = _load_vehicledino_postprocess()
+
 ALLOWED_OCR_MODELS = frozenset({"cct-s-v2-global-model", "cct-xs-v2-global-model"})
 
 OPENVINO_COLORS = ("white", "gray", "yellow", "red", "green", "blue", "black")
@@ -390,6 +408,36 @@ class VehiclePipelineRuntime:
                 return arr
         return []
 
+    def ensure_stage_loaded(self, stage: str) -> dict[str, Any]:
+        """Dynamically load a previously disabled stage without restarting live sessions (AI-001)."""
+        key = str(stage or "").strip().lower()
+        loaders = {
+            "anpr": (lambda: self.alpr is not None, self._load_alpr),
+            "vehicle_attributes": (lambda: self.ov_attrs is not None, self._load_openvino_attributes),
+            "vehicle_make_model": (lambda: self.dino_sess is not None, self._load_vehicledino),
+        }
+        if key not in loaders:
+            return {"ok": False, "stage": key, "error": f"Unknown vehicle stage: {stage}"}
+        is_loaded_fn, load_fn = loaders[key]
+        if is_loaded_fn() and bool((self.stages.get(key) or {}).get("ready")):
+            return {
+                "ok": True,
+                "stage": key,
+                "already_loaded": True,
+                "stage_info": self.stages.get(key) or {},
+                "stages": self.stages,
+            }
+        load_fn()
+        stage_info = self.stages.get(key) or {}
+        return {
+            "ok": bool(stage_info.get("ready")),
+            "stage": key,
+            "already_loaded": False,
+            "stage_info": stage_info,
+            "stages": self.stages,
+            "error": stage_info.get("error"),
+        }
+
     def infer_single_crop(
         self,
         crop_bgr: np.ndarray,
@@ -400,72 +448,103 @@ class VehiclePipelineRuntime:
         min_crop_width: int,
     ) -> dict[str, Any]:
         h, w = crop_bgr.shape[:2]
+        stage_statuses: dict[str, dict[str, Any]] = {
+            "anpr": {"state": "DISABLED", "error": None},
+            "vehicle_attributes": {"state": "DISABLED", "error": None},
+            "vehicle_make_model": {"state": "DISABLED", "error": None},
+        }
+        stage_errors: dict[str, str] = {}
         out: dict[str, Any] = {
             "ok": True,
+            "degraded": False,
             "crop_width": int(w),
             "crop_height": int(h),
             "vehicle_sharpness": _laplacian_sharpness(crop_bgr),
             "plate": None,
             "attributes": None,
             "make_model": None,
+            "stage_statuses": stage_statuses,
+            "stage_errors": stage_errors,
             "latency_ms": {},
         }
 
         t_total_0 = time.perf_counter()
 
         # 1. FastALPR + FastPlateOCR
-        if run_anpr and self.alpr is not None:
-            t0 = time.perf_counter()
-            try:
-                preds = self.alpr.predict(crop_bgr) or []
-                best_plate: dict[str, Any] | None = None
-                best_score = -1.0
-                for pred in preds:
-                    det = getattr(pred, "detection", None)
-                    ocr = getattr(pred, "ocr", None)
-                    bbox_obj = getattr(det, "bounding_box", None) if det is not None else None
-                    det_conf = float(getattr(det, "confidence", 0.0) or 0.0) if det is not None else 0.0
-                    ocr_text = str(getattr(ocr, "text", "") or "").strip() if ocr is not None else ""
-                    ocr_conf_raw = getattr(ocr, "confidence", 0.0) if ocr is not None else 0.0
-                    if isinstance(ocr_conf_raw, (list, tuple, np.ndarray)):
-                        arr = np.asarray(ocr_conf_raw, dtype=np.float32).reshape(-1)
-                        ocr_conf = float(np.mean(arr)) if arr.size > 0 else 0.0
-                    else:
-                        ocr_conf = float(ocr_conf_raw or 0.0)
+        if run_anpr:
+            if self.alpr is None:
+                err_msg = str((self.stages.get("anpr") or {}).get("error") or "ANPR stage unavailable")
+                out["plate_error"] = err_msg
+                stage_errors["anpr"] = err_msg
+                stage_statuses["anpr"] = {"state": "FAILED", "error": err_msg}
+            else:
+                t0 = time.perf_counter()
+                try:
+                    preds = self.alpr.predict(crop_bgr) or []
+                    best_plate: dict[str, Any] | None = None
+                    best_score = -1.0
+                    for pred in preds:
+                        det = getattr(pred, "detection", None)
+                        ocr = getattr(pred, "ocr", None)
+                        bbox_obj = getattr(det, "bounding_box", None) if det is not None else None
+                        det_conf = float(getattr(det, "confidence", 0.0) or 0.0) if det is not None else 0.0
+                        ocr_text = str(getattr(ocr, "text", "") or "").strip() if ocr is not None else ""
+                        ocr_conf_raw = getattr(ocr, "confidence", 0.0) if ocr is not None else 0.0
+                        if isinstance(ocr_conf_raw, (list, tuple, np.ndarray)):
+                            arr = np.asarray(ocr_conf_raw, dtype=np.float32).reshape(-1)
+                            ocr_conf = float(np.mean(arr)) if arr.size > 0 else 0.0
+                        else:
+                            ocr_conf = float(ocr_conf_raw or 0.0)
 
-                    pbbox = None
-                    p_sharp = 0.0
-                    if bbox_obj is not None:
-                        px1 = max(0, min(w - 1, int(getattr(bbox_obj, "x1", 0))))
-                        py1 = max(0, min(h - 1, int(getattr(bbox_obj, "y1", 0))))
-                        px2 = max(px1 + 1, min(w, int(getattr(bbox_obj, "x2", w))))
-                        py2 = max(py1 + 1, min(h, int(getattr(bbox_obj, "y2", h))))
-                        pbbox = {"x1": px1, "y1": py1, "x2": px2, "y2": py2}
-                        p_sharp = _laplacian_sharpness(crop_bgr[py1:py2, px1:px2])
+                        pbbox = None
+                        p_sharp = 0.0
+                        if bbox_obj is not None:
+                            px1 = max(0, min(w - 1, int(getattr(bbox_obj, "x1", 0))))
+                            py1 = max(0, min(h - 1, int(getattr(bbox_obj, "y1", 0))))
+                            px2 = max(px1 + 1, min(w, int(getattr(bbox_obj, "x2", w))))
+                            py2 = max(py1 + 1, min(h, int(getattr(bbox_obj, "y2", h))))
+                            pbbox = {"x1": px1, "y1": py1, "x2": px2, "y2": py2}
+                            p_sharp = _laplacian_sharpness(crop_bgr[py1:py2, px1:px2])
 
-                    score = (ocr_conf * 0.7 + det_conf * 0.3) if ocr_text else det_conf * 0.2
-                    if score > best_score:
-                        best_score = score
-                        best_plate = {
-                            "raw_ocr_text": ocr_text or None,
-                            "plate_confidence": round(ocr_conf, 4) if ocr_text else None,
-                            "detector_confidence": round(det_conf, 4),
-                            "plate_bbox_in_crop": pbbox,
-                            "plate_sharpness": p_sharp,
-                            "detector_model": "yolo-v9-t-384-license-plate-end2end",
-                            "ocr_model": self.ocr_model,
-                        }
-                out["plate"] = best_plate
-            except Exception as exc:
-                out["plate_error"] = str(exc)
-            out["latency_ms"]["alpr_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                        score = (ocr_conf * 0.7 + det_conf * 0.3) if ocr_text else det_conf * 0.2
+                        if score > best_score:
+                            best_score = score
+                            best_plate = {
+                                "raw_ocr_text": ocr_text or None,
+                                "plate_confidence": round(ocr_conf, 4) if ocr_text else None,
+                                "detector_confidence": round(det_conf, 4),
+                                "plate_bbox_in_crop": pbbox,
+                                "plate_sharpness": p_sharp,
+                                "detector_model": "yolo-v9-t-384-license-plate-end2end",
+                                "ocr_model": self.ocr_model,
+                            }
+                    out["plate"] = best_plate
+                    stage_statuses["anpr"] = {"state": "ACTIVE", "error": None}
+                except Exception as exc:
+                    out["plate_error"] = str(exc)
+                    stage_errors["anpr"] = str(exc)
+                    stage_statuses["anpr"] = {"state": "FAILED", "error": str(exc)}
+                out["latency_ms"]["alpr_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
         # 2. OpenVINO vehicle-attributes-recognition-barrier-0039
-        if run_attributes and self.ov_attrs is not None:
-            if w < min_crop_width:
+        if run_attributes:
+            if self.ov_attrs is None:
+                err_msg = str(
+                    (self.stages.get("vehicle_attributes") or {}).get("error")
+                    or "Vehicle attributes stage unavailable"
+                )
+                out["attributes_error"] = err_msg
+                stage_errors["vehicle_attributes"] = err_msg
+                stage_statuses["vehicle_attributes"] = {"state": "FAILED", "error": err_msg}
+            elif w < min_crop_width:
                 out["attributes"] = {
                     "skipped_reason": f"crop_width_{w}_below_min_{min_crop_width}",
                     "model": "vehicle-attributes-recognition-barrier-0039",
+                }
+                stage_statuses["vehicle_attributes"] = {
+                    "state": "SKIPPED",
+                    "error": None,
+                    "reason": f"crop_width_{w}_below_min_{min_crop_width}",
                 }
             else:
                 t0 = time.perf_counter()
@@ -493,84 +572,76 @@ class VehiclePipelineRuntime:
                         "vehicle_type_confidence": round(float(type_vec[t_idx]), 4) if t_idx >= 0 else None,
                         "model": "vehicle-attributes-recognition-barrier-0039",
                     }
+                    stage_statuses["vehicle_attributes"] = {"state": "ACTIVE", "error": None}
                 except Exception as exc:
                     out["attributes_error"] = str(exc)
+                    stage_errors["vehicle_attributes"] = str(exc)
+                    stage_statuses["vehicle_attributes"] = {"state": "FAILED", "error": str(exc)}
                 out["latency_ms"]["attributes_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        # 3. VehicleDINO INT8 ONNX (experimental make & model)
-        if run_make_model and self.dino_sess is not None and self.dino_input_name:
-            if w < min_crop_width:
+        # 3. VehicleDINO INT8 ONNX (experimental make & model; AI-001 RT-DETR postprocessing)
+        if run_make_model:
+            if self.dino_sess is None or not self.dino_input_name:
+                err_msg = str(
+                    (self.stages.get("vehicle_make_model") or {}).get("error")
+                    or "Vehicle make/model stage unavailable"
+                )
+                out["make_model_error"] = err_msg
+                stage_errors["vehicle_make_model"] = err_msg
+                stage_statuses["vehicle_make_model"] = {"state": "FAILED", "error": err_msg}
+            elif w < min_crop_width:
                 out["make_model"] = {
                     "skipped_reason": f"crop_width_{w}_below_min_{min_crop_width}",
                     "experimental": True,
                     "model": "vehicledino_dinov2_int8.onnx",
                 }
+                stage_statuses["vehicle_make_model"] = {
+                    "state": "SKIPPED",
+                    "error": None,
+                    "reason": f"crop_width_{w}_below_min_{min_crop_width}",
+                }
             else:
                 t0 = time.perf_counter()
                 try:
-                    th, tw = self.dino_input_hw
-                    rgb = cv2.cvtColor(cv2.resize(crop_bgr, (tw, th)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-                    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-                    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-                    blob = ((rgb - mean) / std).transpose(2, 0, 1)[None, ...]
+                    blob, expected_box_xyxy = _dino_pp.prepare_vehicledino_letterbox(
+                        crop_bgr,
+                        target_hw=self.dino_input_hw,
+                    )
                     raw_outs = self.dino_sess.run(None, {self.dino_input_name: blob})
                     out_map = {
                         meta.name: raw_outs[i]
                         for i, meta in enumerate(self.dino_sess.get_outputs())
                     }
-
-                    make_label = None
-                    make_conf = None
-                    model_label = None
-                    model_conf = None
-                    dino_type = None
-
-                    if "makes" in out_map:
-                        arr = np.asarray(out_map["makes"], dtype=np.float32)
-                        vec = arr[0, 0] if (arr.ndim == 3 and arr.shape[0] > 0 and arr.shape[1] > 0) else arr.reshape(-1)
-                        probs = _softmax(vec)
-                        if probs.size > 0:
-                            idx = int(np.argmax(probs))
-                            make_conf = round(float(probs[idx]), 4)
-                            make_label = (
-                                self.dino_makes[idx]
-                                if idx < len(self.dino_makes) and self.dino_makes[idx]
-                                else f"make_{idx}"
-                            )
-                    if "models" in out_map:
-                        arr = np.asarray(out_map["models"], dtype=np.float32)
-                        vec = arr[0, 0] if (arr.ndim == 3 and arr.shape[0] > 0 and arr.shape[1] > 0) else arr.reshape(-1)
-                        probs = _softmax(vec)
-                        if probs.size > 0:
-                            idx = int(np.argmax(probs))
-                            model_conf = round(float(probs[idx]), 4)
-                            model_label = (
-                                self.dino_models[idx]
-                                if idx < len(self.dino_models) and self.dino_models[idx]
-                                else f"model_{idx}"
-                            )
-                    if "vehicle_types" in out_map:
-                        arr = np.asarray(out_map["vehicle_types"], dtype=np.float32)
-                        vec = arr[0, 0] if (arr.ndim == 3 and arr.shape[0] > 0 and arr.shape[1] > 0) else arr.reshape(-1)
-                        probs = _softmax(vec)
-                        if probs.size > 0:
-                            idx = int(np.argmax(probs))
-                            dino_type = (
-                                VEHICLEDINO_TYPES[idx] if idx < len(VEHICLEDINO_TYPES) else f"type_{idx}"
-                            )
-
-                    out["make_model"] = {
-                        "vehicle_make": make_label,
-                        "vehicle_make_confidence": make_conf,
-                        "vehicle_model": model_label,
-                        "vehicle_model_confidence": model_conf,
-                        "vehicle_dino_type": dino_type,
-                        "experimental": True,
-                        "model": "vehicledino_dinov2_int8.onnx",
-                    }
+                    out["make_model"] = _dino_pp.decode_vehicledino_outputs(
+                        out_map,
+                        makes_labels=self.dino_makes,
+                        models_labels=self.dino_models,
+                        types_labels=VEHICLEDINO_TYPES,
+                        expected_box_xyxy=expected_box_xyxy,
+                        model_name="vehicledino_dinov2_int8.onnx",
+                    )
+                    stage_statuses["vehicle_make_model"] = {"state": "ACTIVE", "error": None}
                 except Exception as exc:
                     out["make_model_error"] = str(exc)
+                    stage_errors["vehicle_make_model"] = str(exc)
+                    stage_statuses["vehicle_make_model"] = {"state": "FAILED", "error": str(exc)}
                 out["latency_ms"]["make_model_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        requested_stages = [
+            name
+            for name, flag in (
+                ("anpr", run_anpr),
+                ("vehicle_attributes", run_attributes),
+                ("vehicle_make_model", run_make_model),
+            )
+            if flag
+        ]
+        failed_requested = [name for name in requested_stages if name in stage_errors]
+        if failed_requested:
+            out["degraded"] = True
+            if len(failed_requested) >= len(requested_stages):
+                out["ok"] = False
+                out["error"] = "; ".join(f"{k}: {stage_errors[k]}" for k in failed_requested)
 
         out["latency_ms"]["total_ms"] = round((time.perf_counter() - t_total_0) * 1000.0, 2)
         return out
@@ -665,6 +736,11 @@ def main() -> int:
         if cmd == "shutdown":
             print(json.dumps({"ok": True, "shutdown": True}), flush=True)
             break
+
+        if cmd == "ensure_stage_loaded":
+            stage_resp = rt.ensure_stage_loaded(str(req.get("stage") or ""))
+            print(json.dumps(stage_resp), flush=True)
+            continue
 
         if cmd == "infer_crops":
             t_batch_0 = time.perf_counter()

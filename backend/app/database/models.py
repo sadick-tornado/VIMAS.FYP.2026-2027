@@ -865,6 +865,21 @@ class Event(Base):
         index=True,
     )
 
+    occurred_at_is_synthetic: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
+    legal_hold: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+        index=True,
+    )
+
     acknowledged_by: Mapped[str | None] = mapped_column(
         ForeignKey(
             "users.id",
@@ -1289,7 +1304,7 @@ class VideoAnalysisBatch(Base):
     user_id: Mapped[str] = mapped_column(
         ForeignKey(
             "users.id",
-            ondelete="CASCADE",
+            ondelete="RESTRICT",
         ),
         nullable=False,
         index=True,
@@ -1363,7 +1378,7 @@ class VideoAnalysisJob(Base):
     user_id: Mapped[str] = mapped_column(
         ForeignKey(
             "users.id",
-            ondelete="CASCADE",
+            ondelete="RESTRICT",
         ),
         nullable=False,
         index=True,
@@ -2050,6 +2065,9 @@ class Detection(Base):
     observed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
     )
+    occurred_at_is_synthetic: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     processing_timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )
@@ -2249,6 +2267,10 @@ class EvidenceAsset(Base):
             "visibility_scope IN ('PRIVATE_JOB', 'SHARED_SITE')",
             name="visibility_scope",
         ),
+        CheckConstraint(
+            "integrity_status IN ('VERIFIED_AT_WRITE', 'HASHED_RETROACTIVELY', 'HASH_MISMATCH', 'FILE_MISSING', 'UNVERIFIED')",
+            name="integrity_status",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
@@ -2261,6 +2283,16 @@ class EvidenceAsset(Base):
     storage_key: Mapped[str] = mapped_column(Text, nullable=False)
     file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    integrity_status: Mapped[str] = mapped_column(
+        String(32),
+        default="UNVERIFIED",
+        server_default="UNVERIFIED",
+        nullable=False,
+        index=True,
+    )
+    integrity_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     is_original: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
@@ -2292,6 +2324,9 @@ class EvidenceAsset(Base):
         String(32), default="system", server_default="system", nullable=False
     )
     contains_plate_pii: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False, index=True
+    )
+    legal_hold: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False, index=True
     )
     metadata_json: Mapped[dict] = mapped_column(
@@ -2624,10 +2659,10 @@ class DeviceCapabilitySnapshot(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     camera_inventory_id: Mapped[str | None] = mapped_column(
-        ForeignKey("camera_inventory.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("camera_inventory.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     recorder_id: Mapped[str | None] = mapped_column(
-        ForeignKey("recorder_devices.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("recorder_devices.id", ondelete="RESTRICT"), nullable=True, index=True
     )
 
     certainty_level: Mapped[str] = mapped_column(
@@ -2720,7 +2755,7 @@ class RecordingRetrievalTask(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     recorder_id: Mapped[str] = mapped_column(
-        ForeignKey("recorder_devices.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("recorder_devices.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     recorder_channel_id: Mapped[str | None] = mapped_column(
         ForeignKey("recorder_channels.id", ondelete="SET NULL"), nullable=True, index=True
@@ -2788,7 +2823,7 @@ class CameraAnalyticsRegion(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     camera_inventory_id: Mapped[str] = mapped_column(
-        ForeignKey("camera_inventory.id", ondelete="CASCADE"),
+        ForeignKey("camera_inventory.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )
@@ -2966,10 +3001,10 @@ class DeviceHealthObservation(Base):
         ForeignKey("site_areas.id", ondelete="SET NULL"), nullable=True, index=True
     )
     camera_inventory_id: Mapped[str | None] = mapped_column(
-        ForeignKey("camera_inventory.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("camera_inventory.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     recorder_id: Mapped[str | None] = mapped_column(
-        ForeignKey("recorder_devices.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("recorder_devices.id", ondelete="RESTRICT"), nullable=True, index=True
     )
 
     check_type: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -3029,10 +3064,10 @@ class DeviceHealthIncident(Base):
         ForeignKey("site_areas.id", ondelete="SET NULL"), nullable=True, index=True
     )
     camera_inventory_id: Mapped[str | None] = mapped_column(
-        ForeignKey("camera_inventory.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("camera_inventory.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     recorder_id: Mapped[str | None] = mapped_column(
-        ForeignKey("recorder_devices.id", ondelete="CASCADE"), nullable=True, index=True
+        ForeignKey("recorder_devices.id", ondelete="RESTRICT"), nullable=True, index=True
     )
 
     check_type: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -3551,6 +3586,9 @@ class VehicleSighting(Base):
 
     # Telemetry & Retention
     inference_latency_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    legal_hold: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False, index=True
+    )
     expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
@@ -3610,4 +3648,31 @@ class VehicleSightingReview(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False, index=True
+    )
+
+
+class FileDeletionOutbox(Base):
+    """Transactional outbox ensuring managed storage files are unlinked only after DB COMMIT."""
+
+    __tablename__ = "file_deletion_outbox"
+    __table_args__ = (
+        Index("ix_file_deletion_outbox_pending", "deleted_at", "created_at"),
+        CheckConstraint("attempts >= 0", name="attempts"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    storage_domain: Mapped[str] = mapped_column(String(32), nullable=False)
+    storage_key: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(
+        String(80), default="record_deleted", server_default="record_deleted", nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

@@ -76,11 +76,53 @@ export interface Camera {
   [key: string]: unknown;
 }
 
+export interface DetectorSlotStatus {
+  state: 'ACTIVE' | 'DEGRADED' | 'FAILED' | 'DISABLED' | string;
+  last_error?: string | null;
+  consecutive_failures?: number;
+  total_failures?: number;
+  total_successes?: number;
+  last_success_at?: string | null;
+  last_failure_at?: string | null;
+  stages?: Record<string, { state?: string; error?: string | null; reason?: string }>;
+}
+
+export interface MonitoringDetectorHealth {
+  general?: string;
+  fire_smoke?: string;
+  vehicle_pipeline?: string;
+  fire_smoke_load_error?: string | null;
+  safety_detector_degraded?: boolean;
+  degraded_safety_cameras?: string[];
+  degraded_banner?: string | null;
+  model_cards?: Array<{
+    schema_version?: string;
+    model_id?: string;
+    name?: string;
+    role?: string;
+    sha256?: string | null;
+    validation_status?: string;
+    health_state?: string;
+    load_error?: string | null;
+  }>;
+}
+
 export interface ActiveMonitoringCamera {
   id: ID;
   name?: string;
   status?: string;
   last_error?: string | null;
+  detector_states?: Record<string, DetectorSlotStatus>;
+  telemetry?: {
+    frames_evaluated?: number;
+    latency_p50_ms?: number | null;
+    latency_p95_ms?: number | null;
+    confidence_p50?: number | null;
+    confidence_p95?: number | null;
+    abstained_count?: number;
+    invalid_plate_format_count?: number;
+    stage_errors_count?: number;
+  };
 }
 
 export interface ActiveMonitoringModel {
@@ -111,6 +153,7 @@ export interface MonitoringStatus {
   active_cameras?: ActiveMonitoringCamera[];
   started_at?: string;
   ai_provenance?: AiContainmentSummary;
+  detector_health?: MonitoringDetectorHealth;
   [key: string]: unknown;
 }
 

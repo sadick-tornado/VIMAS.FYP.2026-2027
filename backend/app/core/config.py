@@ -171,6 +171,7 @@ class Settings(BaseSettings):
     pre_event_seconds: int = 5
     post_event_seconds: int = 8
     retention_days: int = 30
+    retention_sweep_interval_seconds: int = 3600
     # F03 — Camera connectivity, credential vault, preview, discovery & PTZ limits
     device_credential_key: str | None = None
     device_credential_key_previous: str | None = None

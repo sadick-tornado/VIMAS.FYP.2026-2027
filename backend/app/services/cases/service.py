@@ -216,6 +216,32 @@ def _case_private_job_owners(db: Session, case_id: str) -> set[str]:
     return owners
 
 
+def _apply_legal_hold_for_case_sources(
+    db: Session,
+    *,
+    event: Event | None = None,
+    sighting: VehicleSighting | None = None,
+) -> None:
+    """PRV-002: Automatically mark case-linked events, sightings, and their evidence assets under legal_hold."""
+    asset_ids: set[str] = set()
+    if event is not None:
+        event.legal_hold = True
+        for aid in db.scalars(select(EvidenceAsset.id).where(EvidenceAsset.event_id == event.id)).all():
+            asset_ids.add(str(aid))
+    if sighting is not None:
+        sighting.legal_hold = True
+        for aid in (
+            sighting.vehicle_crop_evidence_id,
+            sighting.plate_crop_evidence_id,
+            sighting.full_frame_evidence_id,
+        ):
+            if aid:
+                asset_ids.add(str(aid))
+    if asset_ids:
+        for asset in db.scalars(select(EvidenceAsset).where(EvidenceAsset.id.in_(asset_ids))).all():
+            asset.legal_hold = True
+
+
 def _validate_active_f01_entities(
     db: Session,
     *,
@@ -1212,6 +1238,7 @@ def create_case(db: Session, *, req: CaseCreateRequest, actor: User) -> dict[str
     assert case_row is not None
 
     for stype, ev, inc, vs in validated_links:
+        _apply_legal_hold_for_case_sources(db, event=ev, sighting=vs)
         db.add(
             CaseSourceLink(
                 case_id=case_row.id,
@@ -1455,6 +1482,7 @@ def link_case_source(db: Session, *, case_id: str, req: CaseSourceLinkRequest, a
     if priv_owner:
         c.visibility_scope = VISIBILITY_PRIVATE_JOB
         c.owner_user_id = priv_owner
+    _apply_legal_hold_for_case_sources(db, event=ev, sighting=vs)
     db.add(
         CaseSourceLink(
             case_id=c.id,

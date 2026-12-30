@@ -429,7 +429,11 @@ def test_overlay_and_shared_enrichment_pipeline_with_fake_worker():
         config={"enabled": True, "anpr_enabled": True, "attributes_enabled": True, "make_model_enabled": False},
         session=FakeVehicleSession(),  # type: ignore[arg-type]
     )
-    assert stats == {"vehicles_processed": 1, "plates_read": 1}
+    assert stats["vehicles_processed"] == 1
+    assert stats["plates_read"] == 1
+    assert stats["degraded"] is False
+    assert stats["vehicle_pipeline_state"] == "ACTIVE"
+    assert stats["stage_errors"] == {}
     assert dets[0]["plate_text"] == "T 555 KLM"
     assert dets[0]["plate_bbox"] == {"x1": 210.0, "y1": 210.0, "x2": 330.0, "y2": 250.0}
     assert dets[0]["vehicle_color"] == "blue"

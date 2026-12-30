@@ -41,6 +41,7 @@ from app.services.ai.yolo import YOLODetectionModel
 from app.services.analysis.media import (
     MediaToolUnavailable,
     VideoNormalizationError,
+    VfrMjpegMkvWriter,
     extract_frame_pts_seconds,
     probe_video_metadata,
     transcode_annotated_video,
@@ -346,8 +347,16 @@ def _open_working_writer(
     fps: float,
     width: int,
     height: int,
-) -> tuple[cv2.VideoWriter | None, Path | None, str | None]:
+) -> tuple[VfrMjpegMkvWriter | cv2.VideoWriter | None, Path | None, str | None]:
     working_base_dir.mkdir(parents=True, exist_ok=True)
+    # DB-005: Prefer exact 1-ms VFR Matroska MJPEG writer so variable-frame-rate recordings
+    # preserve exact source PTS through FFmpeg -fps_mode passthrough H.264 transcoding.
+    mkv_path = working_base_dir / f"{job_id}_working.mkv"
+    try:
+        return VfrMjpegMkvWriter(mkv_path, width, height), mkv_path, None
+    except Exception:
+        logger.exception("VfrMjpegMkvWriter initialization failed for job %s; falling back to OpenCV", job_id)
+
     candidates = [
         ("mp4v", working_base_dir / f"{job_id}_working.mp4"),
         ("MJPG", working_base_dir / f"{job_id}_working.avi"),
@@ -396,7 +405,7 @@ class VideoAnalysisEngine:
             pts_source = "ffprobe_processing_packet_pts" if pts_table else "opencv_pos_msec"
 
         capture: cv2.VideoCapture | None = None
-        writer: cv2.VideoWriter | None = None
+        writer: VfrMjpegMkvWriter | cv2.VideoWriter | None = None
         working_video_path: Path | None = None
         output_video_error: str | None = None
 
@@ -475,7 +484,10 @@ class VideoAnalysisEngine:
                     sampling_fps=sampling_fps,
                 )
                 if writer is not None:
-                    writer.write(ann_inter)
+                    if isinstance(writer, VfrMjpegMkvWriter):
+                        writer.write(ann_inter, p_ts)
+                    else:
+                        writer.write(ann_inter)
                 if req.on_frame_preview is not None and p_idx % 6 == 0:
                     req.on_frame_preview(ann_inter)
             pending_unsampled.clear()
@@ -605,7 +617,10 @@ class VideoAnalysisEngine:
                         sampling_fps=sampling_fps,
                     )
                     if writer is not None:
-                        writer.write(annotated)
+                        if isinstance(writer, VfrMjpegMkvWriter):
+                            writer.write(annotated, ts_seconds)
+                        else:
+                            writer.write(annotated)
                     if req.on_frame_preview is not None:
                         req.on_frame_preview(annotated)
 
@@ -715,6 +730,7 @@ class VideoAnalysisEngine:
                     working_video_path,
                     req.output_video_path,
                     audio_source=audio_src,
+                    preserve_pts=True,
                 )
             except (MediaToolUnavailable, VideoNormalizationError) as exc:
                 output_video_error = str(exc)

@@ -8,7 +8,7 @@
 
 VIMAS is a locally operated, privacy-preserving, CPU-efficient AI surveillance and video-forensics platform designed to run on standard desktop and workstation hardware (developed on a CPU-only **Intel Core i5-6300U**, 2 physical cores / 4 threads, ~15 GiB RAM, with no dedicated GPU).
 
-It brings together a responsive **React/TypeScript SPA**, a modular **FastAPI** backend (**20 route modules**), **PostgreSQL** persistence (**25 sequential Alembic migrations**, head `e7a3c9f1d452`), isolated **Python 3.12** CPU AI inference workers, process-safe **FFmpeg/FFprobe** media pipelines, full operational modules **F01–F11**, **desktop HCI usability compliance**, and complete **English (`EN`) + Kiswahili (`SW`)** bilingual support.
+It brings together a responsive **React/TypeScript SPA**, a modular **FastAPI** backend (**20 route modules**), **PostgreSQL** persistence (**27 sequential Alembic migrations**, head `a4e9d3b7c102`), isolated **Python 3.12** CPU AI inference workers, process-safe **FFmpeg/FFprobe** media pipelines, full operational modules **F01–F11**, **desktop HCI usability compliance**, and complete **English (`EN`) + Kiswahili (`SW`)** bilingual support.
 
 ---
 
@@ -141,7 +141,7 @@ npm --prefix frontend run typecheck
 npm --prefix frontend run build
 node --test --experimental-strip-types frontend/tests/*.test.ts
 
-# Check Alembic migration head (expected: e7a3c9f1d452)
+# Check Alembic migration head (expected: a4e9d3b7c102)
 (cd backend && ../.venv/bin/alembic current)
 ```
 

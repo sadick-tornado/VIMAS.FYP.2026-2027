@@ -5,6 +5,7 @@ Evidence, Review, Timestamp/PTS, Migration, Security, and Export foundation.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -522,7 +523,7 @@ def test_end_to_end_video_and_live_ingestion_reviews_rbac_security_and_exports(
             video_path=str(orig_ds_video),
             original_video_path=str(orig_ds_video),
             effective_processing_path=str(norm_ds_video),
-            original_sha256="c" * 64,
+            original_sha256=hashlib.sha256(orig_ds_video.read_bytes()).hexdigest(),
             model_id=m_fs.id,
             model_name="YOLO26 nano + Fire/Smoke YOLO26n ONNX",
             model_role="general+fire_smoke",

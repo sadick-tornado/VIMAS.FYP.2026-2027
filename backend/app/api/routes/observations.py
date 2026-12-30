@@ -988,6 +988,28 @@ def serve_evidence_asset_content(
     if not resolved.is_file():
         raise HTTPException(404, "Evidence media file is currently unavailable on disk.")
 
+    from app.services.observations.integrity import (
+        EvidenceTamperError,
+        build_integrity_headers,
+        verify_evidence_asset_integrity,
+    )
+
+    try:
+        verified_sha = verify_evidence_asset_integrity(
+            db,
+            asset,
+            resolved,
+            actor=user,
+            verify_always=bool(download),
+        )
+    except EvidenceTamperError as exc:
+        raise HTTPException(
+            409,
+            "Evidence integrity verification failed: on-disk SHA-256 mismatch detected and logged.",
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Evidence media file is currently unavailable on disk.") from exc
+
     # PRV-005: Audit sensitive evidence media access & plate/vehicle crop downloads.
     from app.services.site_registry import record_audit
 
@@ -1001,20 +1023,24 @@ def serve_evidence_asset_content(
             "download": bool(download),
             "asset_type": asset.asset_type,
             "contains_plate_pii": bool(asset_contains_plate_pii(asset)),
+            "sha256": verified_sha,
+            "integrity_status": asset.integrity_status,
         },
     )
     db.commit()
 
     disposition = "attachment" if download else "inline"
+    headers = {
+        "Content-Disposition": build_content_disposition(
+            disposition, asset.display_name or resolved.name, fallback="evidence"
+        ),
+        "Cache-Control": "private, no-store",
+        **build_integrity_headers(asset, sha256=verified_sha),
+    }
     return FileResponse(
         path=resolved,
         media_type=asset.mime_type or "application/octet-stream",
-        headers={
-            "Content-Disposition": build_content_disposition(
-                disposition, asset.display_name or resolved.name, fallback="evidence"
-            ),
-            "Cache-Control": "private, no-store",
-        },
+        headers=headers,
     )
 
 

@@ -77,14 +77,32 @@ def enrich_frame_vehicles(
     """Run Vehicle Intelligence on every vehicle detection in ``detections`` (in-place enrichment)."""
     cfg = config or {}
     if not cfg.get("enabled", settings.vehicle_intelligence_enabled):
-        return {"vehicles_processed": 0, "plates_read": 0}
+        return {
+            "vehicles_processed": 0,
+            "plates_read": 0,
+            "degraded": False,
+            "vehicle_pipeline_state": "DISABLED",
+            "stage_statuses": {},
+            "stage_errors": {},
+            "abstained_count": 0,
+            "invalid_plate_format_count": 0,
+        }
 
     run_anpr = bool(cfg.get("anpr_enabled", settings.vehicle_anpr_enabled))
     run_attrs = bool(cfg.get("attributes_enabled", settings.vehicle_attributes_enabled))
     run_mm = resolve_effective_make_model_enabled(cfg.get("make_model_enabled"))
     ocr_model = str(cfg.get("ocr_model") or settings.vehicle_ocr_model)
     if not (run_anpr or run_attrs or run_mm):
-        return {"vehicles_processed": 0, "plates_read": 0}
+        return {
+            "vehicles_processed": 0,
+            "plates_read": 0,
+            "degraded": False,
+            "vehicle_pipeline_state": "DISABLED",
+            "stage_statuses": {},
+            "stage_errors": {},
+            "abstained_count": 0,
+            "invalid_plate_format_count": 0,
+        }
 
     height, width = frame_bgr.shape[:2]
     vehicle_entries: list[tuple[dict[str, Any], tuple[int, int, int, int], np.ndarray, str]] = []
@@ -105,7 +123,16 @@ def enrich_frame_vehicles(
         vehicle_entries.append((det, coords, crop, track_key))
 
     if not vehicle_entries:
-        return {"vehicles_processed": 0, "plates_read": 0}
+        return {
+            "vehicles_processed": 0,
+            "plates_read": 0,
+            "degraded": False,
+            "vehicle_pipeline_state": "ACTIVE",
+            "stage_statuses": {},
+            "stage_errors": {},
+            "abstained_count": 0,
+            "invalid_plate_format_count": 0,
+        }
 
     sess = session or vehicle_intelligence_session
     crops = [entry[2] for entry in vehicle_entries]
@@ -117,20 +144,66 @@ def enrich_frame_vehicles(
             run_make_model=run_mm,
             ocr_model=ocr_model,
         )
-    except Exception:
+    except Exception as exc:
         logger.exception("Vehicle intelligence enrichment failed on frame %s", frame_index)
-        return {"vehicles_processed": 0, "plates_read": 0}
+        return {
+            "vehicles_processed": 0,
+            "plates_read": 0,
+            "degraded": True,
+            "vehicle_pipeline_state": "FAILED",
+            "stage_statuses": {"worker": {"state": "FAILED", "error": str(exc)}},
+            "stage_errors": {"worker": str(exc)},
+            "abstained_count": 0,
+            "invalid_plate_format_count": 0,
+        }
 
     obs_time = observed_at or datetime.now(timezone.utc)
     plates_read = 0
+    abstained_count = 0
+    invalid_plate_format_count = 0
+    stage_errors: dict[str, str] = {}
+    stage_statuses: dict[str, dict[str, Any]] = {}
+    failed_crops = 0
+    succeeded_crops = 0
 
     for (det, (x1, y1, x2, y2), crop, track_key), res in zip(vehicle_entries, worker_results):
-        if not isinstance(res, dict) or not res.get("ok"):
+        if not isinstance(res, dict):
+            failed_crops += 1
+            stage_errors["worker"] = "Invalid worker result payload"
+            stage_statuses["worker"] = {"state": "FAILED", "error": "Invalid worker result payload"}
             continue
 
+        # Collect structured stage statuses and explicit per-stage errors (AI-006)
+        raw_statuses = res.get("stage_statuses")
+        if isinstance(raw_statuses, dict):
+            for s_name, s_info in raw_statuses.items():
+                if isinstance(s_info, dict):
+                    stage_statuses[s_name] = dict(s_info)
+                    if s_info.get("state") == "FAILED" and s_info.get("error"):
+                        stage_errors[s_name] = str(s_info["error"])
+        for err_key, stage_name in (
+            ("plate_error", "anpr"),
+            ("attributes_error", "vehicle_attributes"),
+            ("make_model_error", "vehicle_make_model"),
+        ):
+            if res.get(err_key):
+                stage_errors[stage_name] = str(res[err_key])
+                stage_statuses[stage_name] = {"state": "FAILED", "error": str(res[err_key])}
+
+        if not res.get("ok"):
+            failed_crops += 1
+            err_text = str(res.get("error") or "Vehicle worker stage failure")
+            if not stage_errors:
+                stage_errors["worker"] = err_text
+                stage_statuses["worker"] = {"state": "FAILED", "error": err_text}
+            continue
+
+        succeeded_crops += 1
         plate_info = res.get("plate") if isinstance(res.get("plate"), dict) else None
         attr_info = res.get("attributes") if isinstance(res.get("attributes"), dict) else None
         mm_info = res.get("make_model") if isinstance(res.get("make_model"), dict) else None
+        if mm_info and mm_info.get("abstained"):
+            abstained_count += 1
 
         plate_bbox_full: dict[str, float] | None = None
         plate_crop_bgr: np.ndarray | None = None
@@ -184,6 +257,8 @@ def enrich_frame_vehicles(
         )
 
         preview = accumulator.add_reading(reading)
+        if raw_plate and preview.get("plate_format_valid") is False:
+            invalid_plate_format_count += 1
         # Attach live consensus preview + current plate sub-box for VIMAS Pro overlay
         if preview.get("plate_text"):
             det["plate_text"] = preview["plate_text"]
@@ -199,4 +274,20 @@ def enrich_frame_vehicles(
         if preview.get("vehicle_model"):
             det["vehicle_model"] = preview["vehicle_model"]
 
-    return {"vehicles_processed": len(vehicle_entries), "plates_read": plates_read}
+    if failed_crops == len(vehicle_entries):
+        v_state = "FAILED"
+    elif stage_errors or failed_crops > 0:
+        v_state = "DEGRADED"
+    else:
+        v_state = "ACTIVE"
+
+    return {
+        "vehicles_processed": len(vehicle_entries),
+        "plates_read": plates_read,
+        "degraded": bool(stage_errors or failed_crops > 0),
+        "vehicle_pipeline_state": v_state,
+        "stage_statuses": stage_statuses,
+        "stage_errors": stage_errors,
+        "abstained_count": abstained_count,
+        "invalid_plate_format_count": invalid_plate_format_count,
+    }

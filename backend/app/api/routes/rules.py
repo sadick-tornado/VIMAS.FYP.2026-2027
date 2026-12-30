@@ -4,6 +4,7 @@ from app.core.permissions import require_permission
 from app.core.tenancy import assert_site_access, site_scope_sql_condition
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.api.dependencies import current_user
 from app.database.models import Camera, MonitoringRule, User, Zone
@@ -119,4 +120,20 @@ def delete_zone(item_id:str,db:Session=Depends(get_db),user:User=Depends(require
     cam = db.get(Camera, obj.camera_id)
     if cam is not None and cam.site_id:
         assert_site_access(db, user, cam.site_id)
-    db.delete(obj); db.commit()
+    dependent_rule = db.scalar(
+        select(MonitoringRule.id).where(MonitoringRule.zone_id == item_id).limit(1)
+    )
+    if dependent_rule is not None:
+        raise HTTPException(
+            409,
+            "Cannot delete zone while monitoring rules reference it; update or delete dependent rules first.",
+        )
+    try:
+        db.delete(obj)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            409,
+            "Cannot delete zone because dependent records still reference it.",
+        ) from exc

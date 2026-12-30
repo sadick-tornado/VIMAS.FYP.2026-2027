@@ -63,6 +63,7 @@ from app.services.connectivity.nvr import recording_retrieval_manager
 from app.services.connectivity.ptz import manual_ptz_controller
 from app.services.connectivity.rtsp import stream_session_manager
 from app.services.health_monitoring.worker import health_monitor_worker
+from app.services.retention_worker import retention_worker
 from app.services.ai.vehicle_runtime import vehicle_intelligence_session
 from app.services.monitoring.manager import monitoring_service
 from app.services.security_logs import (
@@ -347,6 +348,23 @@ async def lifespan(app: FastAPI):
             "and that the video_analysis_jobs table exists."
         ) from exc
 
+    # DB-003: Drain any committed file_deletion_outbox entries left after an earlier crash
+    try:
+        from app.services.storage_outbox import drain_file_deletion_outbox
+
+        outbox_factory = getattr(app.state, "security_log_session_factory", None) or SessionLocal
+        outbox_stats = drain_file_deletion_outbox(session_factory=outbox_factory)
+        if outbox_stats["processed"]:
+            logger.info(
+                "File deletion outbox drained on startup: processed=%s deleted=%s skipped=%s failed=%s",
+                outbox_stats["processed"],
+                outbox_stats["deleted"],
+                outbox_stats["skipped"],
+                outbox_stats["failed"],
+            )
+    except Exception:
+        logger.exception("File deletion outbox startup drain failed")
+
     # FNC-007: Reconcile interrupted NVR recording retrieval tasks & orphaned .mp4.part files
     try:
         nvr_factory = getattr(app.state, "security_log_session_factory", None) or SessionLocal
@@ -367,6 +385,13 @@ async def lifespan(app: FastAPI):
             logger.info("F09 health monitoring worker leader_started=%s", started)
         except Exception:
             logger.exception("F09 health monitoring worker failed to start")
+
+        # PRV-002: Cross-platform DB-leased retention scheduler enforcing dynamic retention & Legal Hold
+        try:
+            ret_started = retention_worker.start(standby_failover=True)
+            logger.info("PRV-002 retention worker leader_started=%s", ret_started)
+        except Exception:
+            logger.exception("PRV-002 retention worker failed to start")
 
     app.state.event_loop = asyncio.get_running_loop()
 
@@ -411,6 +436,11 @@ async def lifespan(app: FastAPI):
             logger.info("F09 health monitoring worker stopped in %.2f ms", shutdown_ms)
         except Exception:
             logger.exception("F09 health monitoring worker shutdown failed")
+
+        try:
+            retention_worker.stop(timeout=3.0)
+        except Exception:
+            logger.exception("PRV-002 retention worker shutdown failed")
 
         try:
             stream_session_manager.stop_all()

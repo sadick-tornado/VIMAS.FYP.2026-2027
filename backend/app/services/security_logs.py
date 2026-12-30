@@ -40,59 +40,19 @@ def resolve_vehicle_retention_days(db: Session) -> int:
 
 
 def prune_expired_vehicle_sightings(db: Session | None = None) -> int:
-    """Delete expired VehicleSighting records and their on-disk evidence crop files."""
-
-    def _prune(session: Session) -> int:
-        now = datetime.now(timezone.utc)
-        retention_days = resolve_vehicle_retention_days(session)
-        cutoff = now - timedelta(days=retention_days)
-        expired_rows = session.scalars(
-            select(VehicleSighting).where(
-                (VehicleSighting.expires_at.is_not(None) & (VehicleSighting.expires_at < now))
-                | (VehicleSighting.expires_at.is_(None) & (VehicleSighting.created_at < cutoff))
-            )
-        ).all()
-        if not expired_rows:
-            return 0
-
-        evidence_ids: set[str] = set()
-        sighting_ids: list[str] = []
-        for row in expired_rows:
-            sighting_ids.append(row.id)
-            for eid in (
-                row.vehicle_crop_evidence_id,
-                row.plate_crop_evidence_id,
-            ):
-                if eid:
-                    evidence_ids.add(eid)
-
-        if evidence_ids:
-            assets = session.scalars(
-                select(EvidenceAsset).where(EvidenceAsset.id.in_(evidence_ids))
-            ).all()
-            storage_root = settings.storage_dir.resolve()
-            for asset in assets:
-                if asset.storage_domain == "storage" and asset.storage_key:
-                    try:
-                        candidate = (storage_root / asset.storage_key).resolve()
-                        if storage_root in candidate.parents and candidate.is_file():
-                            candidate.unlink(missing_ok=True)
-                    except OSError:
-                        logger.warning("Could not delete expired vehicle crop file %s", asset.storage_key)
-            session.execute(delete(EvidenceAsset).where(EvidenceAsset.id.in_(evidence_ids)))
-
-        deleted = session.execute(
-            delete(VehicleSighting).where(VehicleSighting.id.in_(sighting_ids))
-        )
-        return deleted.rowcount or 0
+    """Delete expired unheld VehicleSighting records & ref-counted crops/full-frames via outbox."""
+    from app.services.retention_worker import prune_expired_vehicle_sightings_dynamic
+    from app.services.storage_outbox import drain_file_deletion_outbox
 
     if db is not None:
-        return _prune(db)
+        stats = prune_expired_vehicle_sightings_dynamic(db)
+        return int(stats["sightings_deleted"])
 
     with SessionLocal() as session:
-        count = _prune(session)
+        stats = prune_expired_vehicle_sightings_dynamic(session)
         session.commit()
-        return count
+    drain_file_deletion_outbox(session_factory=SessionLocal)
+    return int(stats["sightings_deleted"])
 
 
 def record_system_error(

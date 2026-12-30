@@ -192,13 +192,13 @@ class RuleEngine:
             else (current >= begins or current <= finishes)
         )
 
-    def _evict_stale_locked(self, now: datetime) -> None:
+    def _evict_stale_locked(self, clock_s: float) -> None:
         """Bound memory of both state caches via TTL expiration and LRU cap."""
         ttl = self._state_ttl_seconds
         # Evict expired previous-center entries from oldest side
         while self._previous_centers:
             _, (_, _, ts) = next(iter(self._previous_centers.items()))
-            if (now - ts).total_seconds() > ttl or len(self._previous_centers) > self._max_entries:
+            if (clock_s - ts) > ttl or len(self._previous_centers) > self._max_entries:
                 self._previous_centers.popitem(last=False)
             else:
                 break
@@ -207,7 +207,7 @@ class RuleEngine:
         while self._last_trigger:
             _, (ts, cd) = next(iter(self._last_trigger.items()))
             effective_ttl = max(ttl, float(cd))
-            if (now - ts).total_seconds() > effective_ttl or len(self._last_trigger) > self._max_entries:
+            if (clock_s - ts) > effective_ttl or len(self._last_trigger) > self._max_entries:
                 self._last_trigger.popitem(last=False)
             else:
                 break
@@ -217,9 +217,9 @@ class RuleEngine:
         key: tuple[str, str, str],
         center: tuple[float, float],
         non_collinear_anchor: tuple[float, float] | None,
-        now: datetime,
+        clock_s: float,
     ) -> None:
-        self._previous_centers[key] = (center, non_collinear_anchor, now)
+        self._previous_centers[key] = (center, non_collinear_anchor, clock_s)
         self._previous_centers.move_to_end(key)
         while len(self._previous_centers) > self._max_entries:
             self._previous_centers.popitem(last=False)
@@ -227,10 +227,10 @@ class RuleEngine:
     def _put_last_trigger_locked(
         self,
         key: tuple[str, str, str],
-        now: datetime,
+        clock_s: float,
         cooldown: int,
     ) -> None:
-        self._last_trigger[key] = (now, cooldown)
+        self._last_trigger[key] = (clock_s, cooldown)
         self._last_trigger.move_to_end(key)
         while len(self._last_trigger) > self._max_entries:
             self._last_trigger.popitem(last=False)
@@ -250,10 +250,12 @@ class RuleEngine:
         rules: list[dict],
         zones: list[dict],
         at: datetime | None = None,
+        monotonic_s: float | None = None,
     ) -> list[RuleTrigger]:
         now = at or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+        clock_s = float(monotonic_s) if monotonic_s is not None else now.timestamp()
         cam_id_str = str(camera_id)
         output: list[RuleTrigger] = []
 
@@ -287,7 +289,7 @@ class RuleEngine:
             valid_detections.append((det, center, conf, cls_name))
 
         with self._lock:
-            self._evict_stale_locked(now)
+            self._evict_stale_locked(clock_s)
 
             for rule in rules or []:
                 if not isinstance(rule, dict):
@@ -459,7 +461,7 @@ class RuleEngine:
                             if prev_entry is None:
                                 applies = False
                                 anchor = center if abs(side_now) > _EPS else None
-                                self._put_previous_center_locked(prev_key, center, anchor, now)
+                                self._put_previous_center_locked(prev_key, center, anchor, clock_s)
                             else:
                                 old_center, old_anchor, _ = prev_entry
                                 ref_point = old_anchor if old_anchor is not None else old_center
@@ -469,13 +471,13 @@ class RuleEngine:
                                     # Point landed directly on the infinite line: keep previous non-collinear
                                     # anchor so the crossing fires cleanly on the next frame if it exits to the other side.
                                     applies = False
-                                    self._put_previous_center_locked(prev_key, center, old_anchor, now)
+                                    self._put_previous_center_locked(prev_key, center, old_anchor, clock_s)
                                 else:
                                     crossed_sides = (side_before > _EPS and side_now < -_EPS) or (
                                         side_before < -_EPS and side_now > _EPS
                                     )
                                     applies = crossed_sides and _segments_intersect(ref_point, center, a, b)
-                                    self._put_previous_center_locked(prev_key, center, center, now)
+                                    self._put_previous_center_locked(prev_key, center, center, clock_s)
                             explanation = "Tracked object crossed configured line"
                     else:
                         # Unknown rule_type fails closed
@@ -486,9 +488,9 @@ class RuleEngine:
 
                     trig_key = (rule_id_str, cam_id_str, track)
                     last_entry = self._last_trigger.get(trig_key)
-                    if last_entry is not None and (now - last_entry[0]).total_seconds() < cooldown:
+                    if last_entry is not None and (clock_s - last_entry[0]) < cooldown:
                         continue
-                    self._put_last_trigger_locked(trig_key, now, cooldown)
+                    self._put_last_trigger_locked(trig_key, clock_s, cooldown)
                     output.append(
                         RuleTrigger(
                             rule_id=rule_id_str,

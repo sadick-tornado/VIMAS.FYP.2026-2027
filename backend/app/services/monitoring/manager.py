@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from queue import Queue, Empty, Full
 from threading import Condition, Event, Thread, RLock
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import Callable, Iterator
 from uuid import uuid4
 import logging
@@ -35,6 +35,16 @@ from app.database.models import (
     Zone,
 )
 from app.database.session import SessionLocal
+from app.services.ai.detector_health import (
+    CAMERA_STATUS_SAFETY_DEGRADED,
+    FIRE_SMOKE_OFFLINE_BANNER,
+    STATE_ACTIVE,
+    STATE_DEGRADED,
+    STATE_DISABLED,
+    STATE_FAILED,
+    CameraDetectorHealthTracker,
+    build_model_card,
+)
 from app.services.ai.fire_smoke import FireSmokeDetector
 from app.services.ai.yolo import YOLODetectionModel
 from app.services.cameras.source import OpenCVCameraSource
@@ -71,6 +81,9 @@ class CameraPipeline:
     status: str = "connecting"
     last_error: str | None = None
     extra_secrets: tuple[str | None, str | None] = (None, None)
+    detector_health: CameraDetectorHealthTracker = field(
+        default_factory=CameraDetectorHealthTracker
+    )
 
     # Preview state is bounded to one latest encoded frame per camera.
     stream_condition: Condition = field(
@@ -123,6 +136,8 @@ class MonitoringService:
         self._selected_model_ids: list[str] = []
         self._general_model_cfg: dict | None = None
         self._fire_model_cfg: dict | None = None
+        self._fire_load_error: str | None = None
+        self._fire_expected: bool = False
         self._session_id: str = ""
 
         self._engine = RuleEngine()
@@ -192,6 +207,77 @@ class MonitoringService:
             else:
                 det_mode = "none"
 
+            active_cam_rows = []
+            any_fs_failed = bool(self._fire_load_error)
+            any_gen_failed = False
+            any_veh_degraded = False
+            degraded_safety_cameras: list[str] = []
+            for pipeline in self._pipelines.values():
+                d_states = pipeline.detector_health.snapshot_states()
+                fs_st = (d_states.get("fire_smoke") or {}).get("state")
+                gen_st = (d_states.get("general") or {}).get("state")
+                veh_st = (d_states.get("vehicle_pipeline") or {}).get("state")
+                if fs_st in (STATE_FAILED, STATE_DEGRADED) or pipeline.status == CAMERA_STATUS_SAFETY_DEGRADED:
+                    any_fs_failed = True
+                    degraded_safety_cameras.append(pipeline.camera_name)
+                if gen_st in (STATE_FAILED, STATE_DEGRADED):
+                    any_gen_failed = True
+                if veh_st in (STATE_FAILED, STATE_DEGRADED):
+                    any_veh_degraded = True
+                active_cam_rows.append(
+                    {
+                        "id": pipeline.camera_id,
+                        "name": pipeline.camera_name,
+                        "status": pipeline.status,
+                        "last_error": pipeline.last_error,
+                        "detector_states": d_states,
+                        "telemetry": pipeline.detector_health.snapshot_telemetry(),
+                    }
+                )
+
+            fs_service_state = (
+                STATE_FAILED
+                if any_fs_failed
+                else (STATE_ACTIVE if fs_ready else STATE_DISABLED)
+            )
+            gen_service_state = (
+                STATE_DEGRADED
+                if any_gen_failed
+                else (STATE_ACTIVE if gen_ready else STATE_DISABLED)
+            )
+            veh_service_state = (
+                STATE_DEGRADED
+                if any_veh_degraded
+                else (
+                    STATE_ACTIVE
+                    if self._vehicle_intelligence_cfg.get("enabled")
+                    else STATE_DISABLED
+                )
+            )
+            model_cards: list[dict] = []
+            if self._general_model_cfg is not None:
+                model_cards.append(
+                    build_model_card(
+                        self._general_model_cfg,
+                        role="general",
+                        health_state=gen_service_state,
+                    )
+                )
+            if self._fire_model_cfg is not None or self._fire_load_error:
+                model_cards.append(
+                    build_model_card(
+                        self._fire_model_cfg,
+                        role="fire_smoke",
+                        health_state=fs_service_state,
+                        load_error=self._fire_load_error,
+                    )
+                )
+
+            degraded_banner = None
+            if any_fs_failed:
+                detail = f" ({self._fire_load_error})" if self._fire_load_error else ""
+                degraded_banner = f"{FIRE_SMOKE_OFFLINE_BANNER}{detail}"
+
             return {
                 "running": self._running,
                 "model_ready": gen_ready,
@@ -207,15 +293,17 @@ class MonitoringService:
                     ),
                 },
                 "ai_provenance": build_ai_containment_summary(),
-                "active_cameras": [
-                    {
-                        "id": pipeline.camera_id,
-                        "name": pipeline.camera_name,
-                        "status": pipeline.status,
-                        "last_error": pipeline.last_error,
-                    }
-                    for pipeline in self._pipelines.values()
-                ],
+                "detector_health": {
+                    "general": gen_service_state,
+                    "fire_smoke": fs_service_state,
+                    "vehicle_pipeline": veh_service_state,
+                    "fire_smoke_load_error": self._fire_load_error,
+                    "safety_detector_degraded": any_fs_failed,
+                    "degraded_safety_cameras": degraded_safety_cameras,
+                    "degraded_banner": degraded_banner,
+                    "model_cards": model_cards,
+                },
+                "active_cameras": active_cam_rows,
                 "started_at": (
                     self._started_at.isoformat()
                     if self._started_at
@@ -506,6 +594,7 @@ class MonitoringService:
                 }
             )
 
+        fire_load_error: str | None = None
         if fire_model_cfg is not None:
             try:
                 f_det = FireSmokeDetector(
@@ -531,14 +620,17 @@ class MonitoringService:
                     raise ValueError(
                         f"Could not load selected Fire & Smoke model '{fire_model_cfg['name']}': {exc}"
                     ) from exc
+                fire_load_error = redact_secrets(str(exc))
                 logger.exception(
-                    "Could not load Fire & Smoke model %s; continuing with general monitoring only",
+                    "Could not load Fire & Smoke model %s; marking safety detector FAILED (AI-006)",
                     fire_model_cfg["weights_path"],
                 )
                 fire_detector = None
 
+        self._fire_load_error = fire_load_error
+        self._fire_expected = bool(fire_model_cfg is not None)
         gen_enabled = detector is not None
-        fs_override: bool | None = (fire_detector is not None) if explicit_selection else None
+        fs_override: bool | None = (fire_detector is not None or fire_load_error is not None) if explicit_selection else None
         return (
             detector,
             fire_detector,
@@ -547,7 +639,7 @@ class MonitoringService:
             loaded_info,
             chosen_ids,
             general_cfg if detector is not None else None,
-            fire_model_cfg if fire_detector is not None else None,
+            fire_model_cfg if (fire_detector is not None or fire_load_error is not None) else None,
         )
 
     def configure_models(self, model_ids: list[str]) -> dict:
@@ -577,6 +669,35 @@ class MonitoringService:
                 self._selected_model_ids = chosen_ids
                 self._general_model_cfg = gen_cfg
                 self._fire_model_cfg = fire_cfg
+
+            # Synchronize active camera health trackers on model hot-swap (AI-006)
+            for pipeline in list(self._pipelines.values()):
+                if self._fire_load_error:
+                    should_alert = pipeline.detector_health.record_failure(
+                        "fire_smoke",
+                        self._fire_load_error,
+                    )
+                    eff_st, eff_err = pipeline.detector_health.effective_camera_status()
+                    pipeline.status = eff_st
+                    pipeline.last_error = eff_err
+                    if should_alert:
+                        self._emit_detector_alert(
+                            pipeline,
+                            detector_name="fire_smoke",
+                            state=STATE_FAILED,
+                            error=self._fire_load_error,
+                        )
+                elif new_fire_det is None:
+                    pipeline.detector_health.set_disabled("fire_smoke")
+                else:
+                    if pipeline.detector_health.record_success("fire_smoke"):
+                        self._emit_detector_alert(
+                            pipeline,
+                            detector_name="fire_smoke",
+                            state=STATE_ACTIVE,
+                            error=None,
+                            recovered=True,
+                        )
 
             if old_det is not None:
                 try:
@@ -708,8 +829,10 @@ class MonitoringService:
                         if pipeline is None:
                             return
 
+                        # DB-005: Capture monotonic_ns and UTC clock at exact frame decode time
+                        item = (frame, monotonic_ns(), datetime.now(timezone.utc))
                         try:
-                            pipeline.frame_queue.put_nowait(frame)
+                            pipeline.frame_queue.put_nowait(item)
 
                         except Full:
                             try:
@@ -718,7 +841,7 @@ class MonitoringService:
                                 pass
 
                             try:
-                                pipeline.frame_queue.put_nowait(frame)
+                                pipeline.frame_queue.put_nowait(item)
                             except Full:
                                 pass
 
@@ -736,7 +859,23 @@ class MonitoringService:
                         worker,
                         camera_inventory_id=camera.camera_inventory_id,
                         extra_secrets=cam_secrets,
+                        detector_health=CameraDetectorHealthTracker(
+                            general_enabled=gen_enabled,
+                            fire_smoke_enabled=bool(fire_detector is not None),
+                            vehicle_enabled=bool(self._vehicle_intelligence_cfg.get("enabled")),
+                            fire_smoke_load_error=self._fire_load_error,
+                        ),
                     )
+                    if self._fire_load_error:
+                        eff_st, eff_err = pipeline.detector_health.effective_camera_status()
+                        pipeline.status = eff_st
+                        pipeline.last_error = eff_err
+                        self._emit_detector_alert(
+                            pipeline,
+                            detector_name="fire_smoke",
+                            state=STATE_FAILED,
+                            error=self._fire_load_error,
+                        )
 
                     pipeline_ref["pipe"] = pipeline
 
@@ -847,6 +986,46 @@ class MonitoringService:
         except Exception:
             logger.exception(
                 "Could not broadcast detection update for camera %s",
+                pipeline.camera_id,
+            )
+
+    def _emit_detector_alert(
+        self,
+        pipeline: CameraPipeline,
+        *,
+        detector_name: str,
+        state: str,
+        error: str | None,
+        recovered: bool = False,
+    ) -> None:
+        """Broadcast high-priority detector failure or recovery alert over WebSocket (AI-006)."""
+        callback = self._event_callback
+        if callback is None:
+            return
+        safe_err = redact_secrets(error, pipeline.extra_secrets) if error else None
+        is_safety = detector_name == "fire_smoke"
+        payload = {
+            "type": "system.detector_recovered" if recovered else "system.detector_failure",
+            "severity": "info" if recovered else ("critical" if is_safety else "warning"),
+            "detector": detector_name,
+            "state": state,
+            "camera_id": pipeline.camera_id,
+            "camera_name": pipeline.camera_name,
+            "camera_status": pipeline.status,
+            "error": safe_err,
+            "banner": (
+                f"{FIRE_SMOKE_OFFLINE_BANNER}{f' ({safe_err})' if safe_err else ''}"
+                if (is_safety and not recovered)
+                else None
+            ),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            callback(payload)
+        except Exception:
+            logger.exception(
+                "Could not broadcast detector health alert (%s) for camera %s",
+                detector_name,
                 pipeline.camera_id,
             )
 
@@ -1128,8 +1307,9 @@ class MonitoringService:
         fire_tracker: CentroidTracker,
         camera_id: str = "",
         cached_fire_tracked: list[dict] | None = None,
+        pipeline: CameraPipeline | None = None,
     ) -> tuple[list[dict], float, bool, str | None]:
-        """Run general and optional Fire & Smoke inference independently."""
+        """Run general and optional Fire & Smoke inference with explicit per-detector health (AI-006)."""
         height, width = frame.shape[:2]
 
         general_tracked: list[dict] = []
@@ -1139,12 +1319,14 @@ class MonitoringService:
         general_error: str | None = None
         general_ms: float | None = None
         fire_ms: float | None = None
+        health = pipeline.detector_health if pipeline is not None else None
 
         with self._model_swap_lock:
             detector = self._detector
             fire_detector = self._fire_detector
             general_expected = self._general_enabled
             fs_override = self._fire_smoke_enabled_override
+            fire_load_error = self._fire_load_error
 
         if detector is not None and detector.is_loaded:
             t0 = monotonic()
@@ -1152,8 +1334,10 @@ class MonitoringService:
                 predicted = detector.predict(frame)
                 general_ms = (monotonic() - t0) * 1000.0
                 general_normalized: list[dict] = []
+                gen_confs: list[float] = []
                 for detection in predicted:
                     box = detection.bbox.to_dict()
+                    gen_confs.append(float(detection.confidence))
                     general_normalized.append(
                         {
                             "class_id": detection.class_id,
@@ -1173,15 +1357,46 @@ class MonitoringService:
                     now=now,
                 )
                 general_ok = True
+                if health is not None:
+                    recovered = health.record_success(
+                        "general",
+                        latency_ms=general_ms,
+                        confidences=gen_confs,
+                    )
+                    if recovered and pipeline is not None:
+                        self._emit_detector_alert(
+                            pipeline,
+                            detector_name="general",
+                            state=STATE_ACTIVE,
+                            error=None,
+                            recovered=True,
+                        )
             except Exception as exc:
                 general_ms = (monotonic() - t0) * 1000.0
-                general_error = f"Inference failed: {exc}"
+                general_error = f"Inference failed: {redact_secrets(str(exc))}"
                 logger.exception(
                     "General YOLO inference failed for camera %s",
                     camera_id,
                 )
+                if health is not None:
+                    should_alert = health.record_failure(
+                        "general",
+                        general_error,
+                        latency_ms=general_ms,
+                    )
+                    if should_alert and pipeline is not None:
+                        self._emit_detector_alert(
+                            pipeline,
+                            detector_name="general",
+                            state=STATE_FAILED,
+                            error=general_error,
+                        )
         elif general_expected:
             general_error = "YOLO model was unloaded"
+            if health is not None:
+                health.record_failure("general", general_error)
+        elif health is not None:
+            health.set_disabled("general")
 
         fs_allowed = (
             bool(self._runtime_inference_cfg.get("fire_smoke_enabled", settings.fire_smoke_enabled))
@@ -1202,11 +1417,7 @@ class MonitoringService:
             if (detector is None and fire_detector is not None)
             else eff_fire_interval
         )
-        if (
-            fs_allowed
-            and fire_detector is not None
-            and fire_detector.is_loaded
-        ):
+        if fs_allowed and fire_detector is not None and fire_detector.is_loaded:
             if last_fire_inference == 0.0 or now - last_fire_inference >= fire_interval:
                 t1 = monotonic()
                 try:
@@ -1218,17 +1429,69 @@ class MonitoringService:
                     )
                     last_fire_inference = now
                     fire_ok = True
-                except Exception:
+                    if health is not None:
+                        fs_confs = [float(d.get("confidence", 0.0)) for d in fire_normalized]
+                        recovered = health.record_success(
+                            "fire_smoke",
+                            latency_ms=fire_ms,
+                            confidences=fs_confs,
+                        )
+                        if recovered and pipeline is not None:
+                            self._emit_detector_alert(
+                                pipeline,
+                                detector_name="fire_smoke",
+                                state=STATE_ACTIVE,
+                                error=None,
+                                recovered=True,
+                            )
+                except Exception as exc:
                     fire_ms = (monotonic() - t1) * 1000.0
                     last_fire_inference = now
+                    fire_tracked = []
+                    fire_err = redact_secrets(str(exc))
                     logger.exception(
-                        "Fire & Smoke inference failed for camera %s",
+                        "Fire & Smoke inference failed for camera %s (AI-006: degrading safety status)",
                         camera_id,
                     )
+                    if health is not None:
+                        should_alert = health.record_failure(
+                            "fire_smoke",
+                            fire_err,
+                            latency_ms=fire_ms,
+                        )
+                        if pipeline is not None:
+                            eff_st, eff_err = health.effective_camera_status()
+                            pipeline.status = eff_st
+                            pipeline.last_error = eff_err
+                            if should_alert:
+                                self._emit_detector_alert(
+                                    pipeline,
+                                    detector_name="fire_smoke",
+                                    state=STATE_FAILED,
+                                    error=fire_err,
+                                )
             elif cached_fire_tracked is not None:
-                # Hold latest tracked hazard boxes between 2.0s fire/smoke intervals so live overlays never blink
-                fire_tracked = list(cached_fire_tracked)
-                fire_ok = True
+                # Hold latest tracked hazard boxes ONLY when fire/smoke detector is currently healthy
+                fs_slot = health.slots["fire_smoke"] if health is not None else None
+                if fs_slot is None or fs_slot.state not in (STATE_FAILED, STATE_DEGRADED):
+                    fire_tracked = list(cached_fire_tracked)
+                    fire_ok = True
+        elif fs_allowed and fire_load_error:
+            if health is not None:
+                should_alert = health.record_failure("fire_smoke", fire_load_error)
+                if pipeline is not None:
+                    eff_st, eff_err = health.effective_camera_status()
+                    pipeline.status = eff_st
+                    pipeline.last_error = eff_err
+                    if should_alert:
+                        self._emit_detector_alert(
+                            pipeline,
+                            detector_name="fire_smoke",
+                            state=STATE_FAILED,
+                            error=fire_load_error,
+                        )
+        elif health is not None and not fs_allowed:
+            health.set_disabled("fire_smoke")
 
         if general_ms is not None or fire_ms is not None:
             logger.debug(
@@ -1279,7 +1542,7 @@ class MonitoringService:
 
         while not pipeline.stop.is_set():
             try:
-                frame = pipeline.frame_queue.get(
+                queued_item = pipeline.frame_queue.get(
                     timeout=0.25
                 )
 
@@ -1301,7 +1564,14 @@ class MonitoringService:
 
                 continue
 
-            now = monotonic()
+            if isinstance(queued_item, tuple) and len(queued_item) == 3:
+                frame, frame_captured_monotonic_ns, frame_captured_utc = queued_item
+                now = frame_captured_monotonic_ns / 1_000_000_000.0
+            else:
+                frame = queued_item
+                frame_captured_monotonic_ns = monotonic_ns()
+                frame_captured_utc = datetime.now(timezone.utc)
+                now = frame_captured_monotonic_ns / 1_000_000_000.0
 
             if now - last_inference < interval:
                 continue
@@ -1319,6 +1589,7 @@ class MonitoringService:
             try:
                 height, width = frame.shape[:2]
 
+                prev_status = pipeline.status
                 normalized, last_fire_inference, any_ok, general_error = (
                     self._infer_frame(
                         frame,
@@ -1328,6 +1599,7 @@ class MonitoringService:
                         fire_tracker=fire_tracker,
                         camera_id=pipeline.camera_id,
                         cached_fire_tracked=latest_fire_tracked,
+                        pipeline=pipeline,
                     )
                 )
                 latest_fire_tracked = [
@@ -1335,39 +1607,33 @@ class MonitoringService:
                 ]
 
                 if not any_ok:
-                    pipeline.status = "error"
-                    pipeline.last_error = general_error or "Inference failed"
+                    eff_st, eff_err = pipeline.detector_health.effective_camera_status()
+                    pipeline.status = (
+                        CAMERA_STATUS_SAFETY_DEGRADED
+                        if eff_st == CAMERA_STATUS_SAFETY_DEGRADED
+                        else "error"
+                    )
+                    pipeline.last_error = eff_err or general_error or "Inference failed"
                     self._update_camera_status(
                         pipeline,
-                        "error",
+                        pipeline.status,
                         pipeline.last_error,
                     )
                     last_inference = now
                     continue
 
-                pipeline.status = "online"
-                pipeline.last_error = general_error
-
-                if now - last_db_update > 5:
-                    self._update_camera_status(
-                        pipeline,
-                        "online",
-                        None,
-                    )
-
-                    last_db_update = now
-
                 frame_buffer.append(frame.copy())
                 infer_sequence += 1
 
-                timestamp = datetime.now(timezone.utc)
+                timestamp = frame_captured_utc
 
                 # F11: Run Vehicle Intelligence & ANPR on every sampled live frame with detected vehicles
                 with self._lock:
                     vi_cfg_live = dict(self._vehicle_intelligence_cfg)
                 if vi_cfg_live.get("enabled") and normalized:
+                    t_vi = monotonic()
                     try:
-                        enrich_frame_vehicles(
+                        vi_res = enrich_frame_vehicles(
                             frame,
                             normalized,
                             accumulator=vehicle_acc,
@@ -1376,11 +1642,76 @@ class MonitoringService:
                             observed_at=timestamp,
                             config=vi_cfg_live,
                         )
-                    except Exception:
+                        vi_ms = (monotonic() - t_vi) * 1000.0
+                        pipeline.detector_health.record_vehicle_telemetry(
+                            abstained_count=int(vi_res.get("abstained_count") or 0),
+                            invalid_plate_format_count=int(vi_res.get("invalid_plate_format_count") or 0),
+                        )
+                        vi_state = str(vi_res.get("vehicle_pipeline_state") or STATE_ACTIVE)
+                        if vi_res.get("degraded") or vi_state in (STATE_DEGRADED, STATE_FAILED):
+                            err_map = vi_res.get("stage_errors") or {}
+                            err_text = "; ".join(f"{k}: {v}" for k, v in err_map.items()) or "Vehicle stage failed"
+                            should_alert = pipeline.detector_health.record_failure(
+                                "vehicle_pipeline",
+                                err_text,
+                                degraded_only=(vi_state == STATE_DEGRADED),
+                                latency_ms=vi_ms,
+                                substage_statuses=vi_res.get("stage_statuses"),
+                            )
+                            if should_alert:
+                                self._emit_detector_alert(
+                                    pipeline,
+                                    detector_name="vehicle_pipeline",
+                                    state=vi_state,
+                                    error=err_text,
+                                )
+                        elif int(vi_res.get("vehicles_processed") or 0) > 0:
+                            recovered = pipeline.detector_health.record_success(
+                                "vehicle_pipeline",
+                                latency_ms=vi_ms,
+                                substage_statuses=vi_res.get("stage_statuses"),
+                            )
+                            if recovered:
+                                self._emit_detector_alert(
+                                    pipeline,
+                                    detector_name="vehicle_pipeline",
+                                    state=STATE_ACTIVE,
+                                    error=None,
+                                    recovered=True,
+                                )
+                    except Exception as exc:
+                        vi_ms = (monotonic() - t_vi) * 1000.0
                         logger.exception(
                             "Live Vehicle Intelligence enrichment failed for camera %s",
                             pipeline.camera_id,
                         )
+                        should_alert = pipeline.detector_health.record_failure(
+                            "vehicle_pipeline",
+                            str(exc),
+                            latency_ms=vi_ms,
+                        )
+                        if should_alert:
+                            self._emit_detector_alert(
+                                pipeline,
+                                detector_name="vehicle_pipeline",
+                                state=STATE_FAILED,
+                                error=str(exc),
+                            )
+                elif not vi_cfg_live.get("enabled"):
+                    pipeline.detector_health.set_disabled("vehicle_pipeline")
+
+                # AI-006: Compute truthful effective camera status (never mask safety-detector failure as 'online')
+                eff_status, eff_error = pipeline.detector_health.effective_camera_status()
+                pipeline.status = eff_status
+                pipeline.last_error = eff_error or general_error
+
+                if eff_status != prev_status or (now - last_db_update > 5):
+                    self._update_camera_status(
+                        pipeline,
+                        pipeline.status,
+                        pipeline.last_error,
+                    )
+                    last_db_update = now
 
                 # Flush aged vehicle tracks cleanly to VehicleSighting + watchlist F02 events
                 if vi_cfg_live.get("enabled") and (now - last_vehicle_flush >= 5.0):
@@ -1491,6 +1822,8 @@ class MonitoringService:
                         for zone in self._zones
                         if zone.get("camera_id") == pipeline.camera_id
                     ],
+                    at=timestamp,
+                    monotonic_s=now,
                 )
 
                 f05_derived_events = []
@@ -1547,7 +1880,8 @@ class MonitoringService:
                         snapshot_dir
                         / (
                             f"{timestamp.strftime('%Y%m%dT%H%M%S')}_"
-                            f"{pipeline.camera_id[:8]}.jpg"
+                            f"{timestamp.microsecond // 1000:03d}_"
+                            f"{pipeline.camera_id[:8]}_{uuid4().hex[:8]}.jpg"
                         )
                     )
 
@@ -1728,7 +2062,8 @@ class MonitoringService:
                 recordings_dir
                 / (
                     f"{timestamp.strftime('%Y%m%dT%H%M%S')}_"
-                    f"{pipeline.camera_id[:8]}.mp4"
+                    f"{timestamp.microsecond // 1000:03d}_"
+                    f"{pipeline.camera_id[:8]}_{uuid4().hex[:8]}.mp4"
                 )
             )
 

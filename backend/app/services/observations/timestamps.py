@@ -7,10 +7,12 @@ Key invariants
 * Preserve integer ``pts`` and exact stream ``time_base`` (``num / den``) wherever FFprobe
   reports them, deriving ``timestamp_s = (pts - offset_pts) * (num / den)`` via exact
   rational arithmetic.
-* Explicitly classify timestamp quality/uncertainty (``EXACT_PTS``, ``PACKET_PTS_TIME``,
-  ``DECODER_POS_MSEC``, ``NOMINAL_FPS_FALLBACK``, ``LIVE_WALLCLOCK``, ``UNKNOWN``).
-* Verify original-versus-normalized-processing-copy frame/timestamp correspondence before
-  relying on frame-index equality.
+* Never label a ``dts`` / ``dts_time`` fallback as ``EXACT_PTS`` — explicitly classify it
+  as ``DECODE_DTS_FALLBACK`` (VIMAS-AUD-DB-005).
+* Never drop packets lacking PTS/DTS before ``enumerate()`` — preserve true ``frame_index``
+  alignment by marking ``INTERPOLATED_FPS`` (when safely interpolated) or ``MISSING_PTS``.
+* Use one shared ``normalize_stream_pts_offset()`` helper across both ``observations`` and
+  ``analysis`` pipelines so start-time normalization never drifts.
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ from typing import Any
 class TimestampQuality(StrEnum):
     EXACT_PTS = "EXACT_PTS"
     PACKET_PTS_TIME = "PACKET_PTS_TIME"
+    DECODE_DTS_FALLBACK = "DECODE_DTS_FALLBACK"
+    INTERPOLATED_FPS = "INTERPOLATED_FPS"
+    MISSING_PTS = "MISSING_PTS"
     DECODER_POS_MSEC = "DECODER_POS_MSEC"
     NOMINAL_FPS_FALLBACK = "NOMINAL_FPS_FALLBACK"
     LIVE_WALLCLOCK = "LIVE_WALLCLOCK"
@@ -36,11 +41,26 @@ class TimestampQuality(StrEnum):
 
 UNCERTAIN_TIMESTAMP_QUALITIES = frozenset(
     {
+        TimestampQuality.DECODE_DTS_FALLBACK.value,
+        TimestampQuality.INTERPOLATED_FPS.value,
+        TimestampQuality.MISSING_PTS.value,
         TimestampQuality.DECODER_POS_MSEC.value,
         TimestampQuality.NOMINAL_FPS_FALLBACK.value,
         TimestampQuality.UNKNOWN.value,
     }
 )
+
+_QUALITY_SEVERITY_RANK: dict[str, int] = {
+    TimestampQuality.EXACT_PTS.value: 0,
+    TimestampQuality.LIVE_WALLCLOCK.value: 0,
+    TimestampQuality.PACKET_PTS_TIME.value: 1,
+    TimestampQuality.DECODE_DTS_FALLBACK.value: 2,
+    TimestampQuality.INTERPOLATED_FPS.value: 3,
+    TimestampQuality.DECODER_POS_MSEC.value: 3,
+    TimestampQuality.NOMINAL_FPS_FALLBACK.value: 4,
+    TimestampQuality.MISSING_PTS.value: 5,
+    TimestampQuality.UNKNOWN.value: 6,
+}
 
 
 def is_timestamp_uncertain(quality: str | None) -> bool:
@@ -82,8 +102,71 @@ def pts_to_seconds(
     return round(max(0.0, float(exact)), 6)
 
 
+def normalize_stream_pts_offset(
+    *,
+    first_raw_s: float,
+    first_pts: int | None = None,
+    stream_start_pts: int | None = None,
+    tb_num: int | None = None,
+    tb_den: int | None = None,
+) -> tuple[int, float]:
+    """Unified non-zero stream start-time offset normalization shared across VIMAS pipelines.
+
+    - If stream declares a positive ``start_pts`` matching/preceding the first packet, or
+    - If the first packet starts > 0.5s (e.g. sliced MPEG-TS / broadcast recording) or < 0.0s,
+    returns ``(applied_offset_pts, applied_offset_s)`` to normalize clip time to ``0.0s`` while
+    preserving original integer ``pts`` and ``start_pts`` provenance.
+    """
+    if (
+        stream_start_pts is not None
+        and stream_start_pts > 0
+        and first_pts is not None
+        and first_pts >= stream_start_pts
+        and tb_num is not None
+        and tb_den is not None
+    ):
+        return (
+            int(stream_start_pts),
+            float(Fraction(int(stream_start_pts), 1) * Fraction(int(tb_num), int(tb_den))),
+        )
+    if first_raw_s > 0.5 or first_raw_s < 0.0:
+        if first_pts is not None and tb_num is not None and tb_den is not None:
+            off_pts = int(first_pts)
+            return (
+                off_pts,
+                float(Fraction(off_pts, 1) * Fraction(int(tb_num), int(tb_den))),
+            )
+        return (0, float(first_raw_s))
+    return (0, 0.0)
+
+
+def _parse_optional_int(val: Any) -> int | None:
+    if val in (None, "", "N/A"):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_optional_float(val: Any) -> float | None:
+    if val in (None, "", "N/A"):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Parse FFprobe JSON ``streams`` + ``packets`` output into an ordered PTS timeline."""
+    """Parse FFprobe JSON ``streams`` + ``packets`` output into an ordered PTS timeline.
+
+    DB-005 invariants:
+    - Distinguishes true ``pts``/``pts_time`` from ``dts``/``dts_time`` (``DECODE_DTS_FALLBACK``).
+    - Preserves packets missing both PTS and DTS without shifting subsequent ``frame_index`` values,
+      interpolating when neighbours or ``nominal_fps`` exist (``INTERPOLATED_FPS``) or keeping
+      ``timestamp_s=None`` (``MISSING_PTS``).
+    """
     streams = payload.get("streams") or []
     vs = streams[0] if streams and isinstance(streams[0], dict) else {}
 
@@ -91,29 +174,11 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
     tb_num = tb[0] if tb else None
     tb_den = tb[1] if tb else None
 
-    stream_start_pts: int | None = None
-    raw_start_pts = vs.get("start_pts")
-    if raw_start_pts not in (None, "", "N/A"):
-        try:
-            stream_start_pts = int(raw_start_pts)
-        except (TypeError, ValueError):
-            stream_start_pts = None
+    stream_start_pts = _parse_optional_int(vs.get("start_pts"))
+    stream_start_time_s = _parse_optional_float(vs.get("start_time"))
 
-    stream_start_time_s: float | None = None
-    raw_start_time = vs.get("start_time")
-    if raw_start_time not in (None, "", "N/A"):
-        try:
-            stream_start_time_s = float(raw_start_time)
-        except (TypeError, ValueError):
-            stream_start_time_s = None
-
-    declared_nb_frames: int | None = None
-    raw_nb = vs.get("nb_frames")
-    if raw_nb not in (None, "", "N/A"):
-        try:
-            declared_nb_frames = max(0, int(raw_nb))
-        except (TypeError, ValueError):
-            declared_nb_frames = None
+    raw_nb = _parse_optional_int(vs.get("nb_frames"))
+    declared_nb_frames = max(0, raw_nb) if raw_nb is not None else None
 
     video_codec: str | None = None
     raw_codec = vs.get("codec_name")
@@ -129,51 +194,30 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 nominal_fps = round(fps_val, 4)
                 break
 
-    width: int | None = None
-    height: int | None = None
-    for dim_key, target_name in (("width", "w"), ("height", "h")):
-        raw_dim = vs.get(dim_key)
-        if raw_dim not in (None, "", "N/A"):
-            try:
-                v = int(raw_dim)
-                if v > 0:
-                    if target_name == "w":
-                        width = v
-                    else:
-                        height = v
-            except (TypeError, ValueError):
-                pass
+    width = _parse_optional_int(vs.get("width"))
+    if width is not None and width <= 0:
+        width = None
+    height = _parse_optional_int(vs.get("height"))
+    if height is not None and height <= 0:
+        height = None
 
     packets = payload.get("packets") or []
-    raw_entries: list[dict[str, Any]] = []
+    parsed_packets: list[dict[str, Any]] = []
     missing_pts_packets = 0
+    dts_fallback_packets = 0
 
     for pkt_idx, pkt in enumerate(packets):
         if not isinstance(pkt, dict):
             continue
-        pts_int: int | None = None
-        for key in ("pts", "dts"):
-            val = pkt.get(key)
-            if val not in (None, "", "N/A"):
-                try:
-                    pts_int = int(val)
-                    break
-                except (TypeError, ValueError):
-                    continue
 
-        pts_time_f: float | None = None
-        for key in ("pts_time", "dts_time"):
-            val = pkt.get(key)
-            if val not in (None, "", "N/A"):
-                try:
-                    pts_time_f = float(val)
-                    break
-                except (TypeError, ValueError):
-                    continue
+        pts_int = _parse_optional_int(pkt.get("pts"))
+        pts_time_f = _parse_optional_float(pkt.get("pts_time"))
+        dts_int = _parse_optional_int(pkt.get("dts"))
+        dts_time_f = _parse_optional_float(pkt.get("dts_time"))
 
         if pts_int is not None and tb_num is not None and tb_den is not None:
             raw_sec = float(Fraction(pts_int, 1) * Fraction(tb_num, tb_den))
-            raw_entries.append(
+            parsed_packets.append(
                 {
                     "pkt_idx": pkt_idx,
                     "pts": pts_int,
@@ -182,7 +226,7 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             )
         elif pts_time_f is not None:
-            raw_entries.append(
+            parsed_packets.append(
                 {
                     "pkt_idx": pkt_idx,
                     "pts": pts_int,
@@ -190,10 +234,63 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     "quality": TimestampQuality.PACKET_PTS_TIME.value,
                 }
             )
+        elif dts_int is not None and tb_num is not None and tb_den is not None:
+            dts_fallback_packets += 1
+            raw_sec = float(Fraction(dts_int, 1) * Fraction(tb_num, tb_den))
+            parsed_packets.append(
+                {
+                    "pkt_idx": pkt_idx,
+                    "pts": dts_int,
+                    "raw_seconds": raw_sec,
+                    "quality": TimestampQuality.DECODE_DTS_FALLBACK.value,
+                }
+            )
+        elif dts_time_f is not None:
+            dts_fallback_packets += 1
+            parsed_packets.append(
+                {
+                    "pkt_idx": pkt_idx,
+                    "pts": dts_int,
+                    "raw_seconds": dts_time_f,
+                    "quality": TimestampQuality.DECODE_DTS_FALLBACK.value,
+                }
+            )
         else:
             missing_pts_packets += 1
+            parsed_packets.append(
+                {
+                    "pkt_idx": pkt_idx,
+                    "pts": None,
+                    "raw_seconds": None,
+                    "quality": TimestampQuality.MISSING_PTS.value,
+                }
+            )
 
-    if not raw_entries:
+    if not parsed_packets:
+        return {
+            "time_base_num": tb_num,
+            "time_base_den": tb_den,
+            "start_pts": stream_start_pts,
+            "start_time_s": stream_start_time_s,
+            "applied_offset_pts": 0,
+            "applied_offset_s": 0.0,
+            "declared_frame_count": declared_nb_frames,
+            "packet_count": 0,
+            "missing_pts_packets": 0,
+            "dts_fallback_packets": 0,
+            "video_codec": video_codec,
+            "nominal_fps": nominal_fps,
+            "width": width,
+            "height": height,
+            "quality": TimestampQuality.UNKNOWN.value,
+            "entries": [],
+        }
+
+    # Separate timestamped packets for presentation-order sorting while keeping missing-PTS
+    # packets anchored at their original slot indices so subsequent frame_index never shifts!
+    timed_indices = [i for i, item in enumerate(parsed_packets) if item["raw_seconds"] is not None]
+    if not timed_indices:
+        # Zero packets carried any timestamp at all: never fabricate timestamps without container evidence
         return {
             "time_base_num": tb_num,
             "time_base_den": tb_den,
@@ -204,6 +301,7 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "declared_frame_count": declared_nb_frames,
             "packet_count": 0,
             "missing_pts_packets": missing_pts_packets,
+            "dts_fallback_packets": dts_fallback_packets,
             "video_codec": video_codec,
             "nominal_fps": nominal_fps,
             "width": width,
@@ -212,41 +310,34 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "entries": [],
         }
 
-    # Presentation order sort (preserving packet index tie-breaker)
-    raw_entries.sort(key=lambda item: (item["raw_seconds"], item["pkt_idx"]))
+    # Sort only the timed packets by (raw_seconds, pkt_idx) and place them back into timed_indices
+    timed_items = sorted(
+        (parsed_packets[i] for i in timed_indices),
+        key=lambda item: (float(item["raw_seconds"]), int(item["pkt_idx"])),
+    )
+    ordered_packets = list(parsed_packets)
+    for slot_idx, item in zip(timed_indices, timed_items):
+        ordered_packets[slot_idx] = item
 
-    first_raw_s = float(raw_entries[0]["raw_seconds"])
-    first_pts = raw_entries[0]["pts"]
-    applied_offset_pts = 0
-    applied_offset_s = 0.0
+    first_timed = timed_items[0]
+    first_raw_s = float(first_timed["raw_seconds"])
+    first_pts = first_timed["pts"]
+    applied_offset_pts, applied_offset_s = normalize_stream_pts_offset(
+        first_raw_s=first_raw_s,
+        first_pts=first_pts,
+        stream_start_pts=stream_start_pts,
+        tb_num=tb_num,
+        tb_den=tb_den,
+    )
 
-    # Handle non-zero stream start time cleanly:
-    # - If stream declares a positive start_pts matching/preceding first packet, or
-    # - First packet starts > 0.5s (e.g. sliced MPEG-TS / broadcast recording),
-    # normalize relative clip timeline to 0.0 while retaining raw integer ``pts`` and ``start_pts``.
-    if (
-        stream_start_pts is not None
-        and stream_start_pts > 0
-        and first_pts is not None
-        and first_pts >= stream_start_pts
-        and tb_num is not None
-        and tb_den is not None
-    ):
-        applied_offset_pts = stream_start_pts
-        applied_offset_s = float(Fraction(stream_start_pts, 1) * Fraction(tb_num, tb_den))
-    elif first_raw_s > 0.5 or first_raw_s < 0.0:
-        if first_pts is not None and tb_num is not None and tb_den is not None:
-            applied_offset_pts = int(first_pts)
-            applied_offset_s = float(Fraction(applied_offset_pts, 1) * Fraction(tb_num, tb_den))
-        else:
-            applied_offset_s = first_raw_s
-
-    entries: list[dict[str, Any]] = []
-    last_ts = 0.0
-    has_packet_only = False
-    for frame_idx, item in enumerate(raw_entries):
+    # First pass: compute exact/normalized relative seconds for all timed slots
+    slot_ts: list[float | None] = [None] * len(ordered_packets)
+    slot_qual: list[str] = [item["quality"] for item in ordered_packets]
+    for idx, item in enumerate(ordered_packets):
+        if item["raw_seconds"] is None:
+            continue
         if (
-            item["quality"] == TimestampQuality.EXACT_PTS.value
+            item["quality"] in {TimestampQuality.EXACT_PTS.value, TimestampQuality.DECODE_DTS_FALLBACK.value}
             and item["pts"] is not None
             and tb_num is not None
             and tb_den is not None
@@ -254,33 +345,63 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
             ts_val = pts_to_seconds(
                 item["pts"], tb_num, tb_den, start_pts=applied_offset_pts
             )
-            ts_s = ts_val if ts_val is not None else max(0.0, item["raw_seconds"] - applied_offset_s)
+            ts_s = ts_val if ts_val is not None else max(0.0, float(item["raw_seconds"]) - applied_offset_s)
         else:
-            has_packet_only = True
             ts_s = round(max(0.0, float(item["raw_seconds"]) - applied_offset_s), 6)
+        slot_ts[idx] = round(ts_s, 6)
 
-        if frame_idx > 0 and ts_s < last_ts:
-            ts_s = last_ts
-        last_ts = ts_s
+    # Second pass: explicitly interpolate missing-PTS slots without shifting any frame_index
+    fps_step = (1.0 / nominal_fps) if (nominal_fps and nominal_fps > 0.0) else None
+    n_total = len(ordered_packets)
+    for idx in range(n_total):
+        if slot_ts[idx] is not None:
+            continue
+        prev_idx = next((j for j in range(idx - 1, -1, -1) if slot_ts[j] is not None), None)
+        next_idx = next((j for j in range(idx + 1, n_total) if slot_ts[j] is not None), None)
+        if prev_idx is not None and next_idx is not None:
+            frac = (idx - prev_idx) / float(next_idx - prev_idx)
+            interp = float(slot_ts[prev_idx]) + frac * (float(slot_ts[next_idx]) - float(slot_ts[prev_idx]))
+            slot_ts[idx] = round(max(0.0, interp), 6)
+            slot_qual[idx] = TimestampQuality.INTERPOLATED_FPS.value
+        elif prev_idx is not None and fps_step is not None:
+            interp = float(slot_ts[prev_idx]) + (idx - prev_idx) * fps_step
+            slot_ts[idx] = round(max(0.0, interp), 6)
+            slot_qual[idx] = TimestampQuality.INTERPOLATED_FPS.value
+        elif next_idx is not None and fps_step is not None:
+            interp = max(0.0, float(slot_ts[next_idx]) - (next_idx - idx) * fps_step)
+            slot_ts[idx] = round(interp, 6)
+            slot_qual[idx] = TimestampQuality.INTERPOLATED_FPS.value
+        else:
+            slot_ts[idx] = None
+            slot_qual[idx] = TimestampQuality.MISSING_PTS.value
 
+    entries = []
+    last_ts = 0.0
+    worst_rank = -1
+    overall_quality = TimestampQuality.EXACT_PTS.value
+
+    for frame_idx, item in enumerate(ordered_packets):
+        ts_opt = slot_ts[frame_idx]
+        if ts_opt is not None:
+            if frame_idx > 0 and ts_opt < last_ts:
+                ts_opt = last_ts
+            last_ts = ts_opt
+            ts_opt = round(ts_opt, 6)
+        qual = slot_qual[frame_idx]
+        rank = _QUALITY_SEVERITY_RANK.get(qual, 6)
+        if rank > worst_rank:
+            worst_rank = rank
+            overall_quality = qual
         entries.append(
             {
                 "frame_index": frame_idx,
                 "pts": item["pts"],
                 "time_base_num": tb_num,
                 "time_base_den": tb_den,
-                "timestamp_s": round(ts_s, 6),
-                "quality": item["quality"],
+                "timestamp_s": ts_opt,
+                "quality": qual,
             }
         )
-
-    overall_quality = (
-        TimestampQuality.PACKET_PTS_TIME.value
-        if has_packet_only
-        else TimestampQuality.EXACT_PTS.value
-    )
-    if missing_pts_packets > 0 and overall_quality == TimestampQuality.EXACT_PTS.value:
-        overall_quality = TimestampQuality.PACKET_PTS_TIME.value
 
     return {
         "time_base_num": tb_num,
@@ -296,6 +417,7 @@ def parse_ffprobe_pts_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "declared_frame_count": declared_nb_frames,
         "packet_count": len(entries),
         "missing_pts_packets": missing_pts_packets,
+        "dts_fallback_packets": dts_fallback_packets,
         "video_codec": video_codec,
         "nominal_fps": nominal_fps,
         "width": width,
@@ -367,7 +489,9 @@ def align_original_and_derivative_timelines(
       4. If original lacks packet timestamps, uses processing PTS
          (``mapping_mode="processing_pts_fallback"``).
     """
-    orig_entries = list(orig_timeline.get("entries") or [])
+    orig_entries = [
+        e for e in (orig_timeline.get("entries") or []) if e.get("timestamp_s") is not None
+    ]
     if not is_derivative or proc_timeline is None:
         return {
             **orig_timeline,
@@ -375,7 +499,9 @@ def align_original_and_derivative_timelines(
             "max_drift_s": 0.0,
         }
 
-    proc_entries = list(proc_timeline.get("entries") or [])
+    proc_entries = [
+        e for e in (proc_timeline.get("entries") or []) if e.get("timestamp_s") is not None
+    ]
     if orig_entries and proc_entries and len(orig_entries) == len(proc_entries):
         max_drift = max(
             abs(float(o["timestamp_s"]) - float(p["timestamp_s"]))

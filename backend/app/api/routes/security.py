@@ -10,6 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import delete, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.permissions import (
@@ -21,9 +22,20 @@ from app.core.permissions import (
 from app.core.security import hash_password, validate_user_password
 from app.core.sql_safety import LIKE_ESCAPE_CHAR, like_contains
 from app.api.dependencies import current_user
-from app.database.models import AuditLog, Site, SystemLog, User, UserSiteMembership
+from app.database.models import (
+    AuditLog,
+    EvidenceAsset,
+    IncidentCase,
+    ReviewRecord,
+    Site,
+    SystemLog,
+    User,
+    UserSiteMembership,
+    VehicleSightingReview,
+    VideoAnalysisBatch,
+    VideoAnalysisJob,
+)
 from app.database.session import get_db
-from app.services.analysis.jobs import analysis_manager
 from app.services.audit_integrity import verify_audit_log_hash_chain
 from app.services.auth_sessions import revoke_all_user_sessions
 from app.services.live_revocation import live_connection_registry
@@ -304,6 +316,48 @@ def update_user(
     return public_user(user)
 
 
+def _user_has_evidentiary_history(db: Session, user_id: str) -> list[str]:
+    """Return non-empty list of evidentiary record categories owned/authored by ``user_id``."""
+    reasons: list[str] = []
+    if db.scalar(select(VideoAnalysisJob.id).where(VideoAnalysisJob.user_id == user_id).limit(1)):
+        reasons.append("video_analysis_jobs")
+    if db.scalar(select(VideoAnalysisBatch.id).where(VideoAnalysisBatch.user_id == user_id).limit(1)):
+        reasons.append("video_analysis_batches")
+    if db.scalar(select(ReviewRecord.id).where(ReviewRecord.reviewer_id == user_id).limit(1)):
+        reasons.append("review_records")
+    if db.scalar(
+        select(IncidentCase.id)
+        .where(
+            or_(
+                IncidentCase.created_by_id == user_id,
+                IncidentCase.owner_user_id == user_id,
+                IncidentCase.assignee_id == user_id,
+                IncidentCase.acknowledged_by_id == user_id,
+                IncidentCase.escalated_by_id == user_id,
+                IncidentCase.resolved_by_id == user_id,
+            )
+        )
+        .limit(1)
+    ):
+        reasons.append("incident_cases")
+    if db.scalar(
+        select(EvidenceAsset.id)
+        .where(
+            or_(
+                EvidenceAsset.created_by_id == user_id,
+                EvidenceAsset.owner_user_id == user_id,
+            )
+        )
+        .limit(1)
+    ):
+        reasons.append("evidence_assets")
+    if db.scalar(
+        select(VehicleSightingReview.id).where(VehicleSightingReview.actor_id == user_id).limit(1)
+    ):
+        reasons.append("vehicle_sighting_reviews")
+    return reasons
+
+
 @router.delete("/users/{user_id}")
 def delete_user(
     user_id: str,
@@ -317,10 +371,18 @@ def delete_user(
         raise HTTPException(status_code=409, detail="You cannot delete your own account.")
     _ensure_not_last_admin(db, user, "viewer", False)
 
-    try:
-        analysis_manager.delete_for_user(user.id)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # DB-003: Hard-deleting a user with evidentiary history destroys provenance or violates
+    # ON DELETE RESTRICT. Require account deactivation (is_active=false) instead.
+    evidentiary_refs = _user_has_evidentiary_history(db, user.id)
+    if evidentiary_refs:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cannot permanently delete user with existing evidentiary history "
+                f"({', '.join(evidentiary_refs)}). Deactivate the account instead "
+                "(PATCH /api/security/users/{user_id} with is_active=false) to preserve provenance."
+            ),
+        )
 
     deleted_snapshot = {
         "target_email": user.email,
@@ -328,17 +390,28 @@ def delete_user(
         "role": user.role,
         "was_active": bool(user.is_active),
     }
-    db.delete(user)
-    db.add(
-        AuditLog(
-            user_id=actor.id,
-            action="security.user.deleted",
-            entity_type="user",
-            entity_id=user_id,
-            details=deleted_snapshot,
+    try:
+        db.delete(user)
+        db.add(
+            AuditLog(
+                user_id=actor.id,
+                action="security.user.deleted",
+                entity_type="user",
+                entity_id=user_id,
+                details=deleted_snapshot,
+            )
         )
-    )
-    db.commit()
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cannot permanently delete user because dependent evidentiary records still "
+                "reference this account. Deactivate the account instead."
+            ),
+        ) from exc
+
     live_connection_registry.disconnect_user(
         user_id,
         reason="account_deleted",

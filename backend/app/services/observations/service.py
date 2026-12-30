@@ -689,6 +689,13 @@ def resolve_or_create_model_snapshot(
         )
 
     sha = model_sha256 or (model_row.sha256 if model_row is not None else None)
+    if not sha and model_row is not None and model_row.weights_path:
+        wpath = Path(model_row.weights_path).expanduser()
+        if wpath.is_file():
+            from app.services.observations.integrity import compute_file_sha256
+
+            sha, _ = compute_file_sha256(wpath)
+            model_row.sha256 = sha
     arch = architecture or (model_row.architecture if model_row is not None else None)
     prec = precision or (model_row.precision if model_row is not None else "FP32") or "FP32"
     tsk = task or (model_row.task if model_row is not None else "object detection") or "object detection"
@@ -949,6 +956,7 @@ def validate_and_normalize_detection_payload(
         "source_timestamp_s": round(ts_s, 6) if ts_s is not None else None,
         "timestamp_quality": ts_qual,
         "observed_at": obs_ts,
+        "occurred_at_is_synthetic": bool(raw.get("occurred_at_is_synthetic", False)),
         "processing_timestamp": proc_ts,
         "inference_status": str(raw.get("inference_status") or "ANALYSED")[:32],
         "tracking_id": tracking_id,
@@ -1203,6 +1211,7 @@ def ingest_detection_batch(
                 source_timestamp_s=norm["source_timestamp_s"],
                 timestamp_quality=norm["timestamp_quality"],
                 observed_at=norm["observed_at"],
+                occurred_at_is_synthetic=bool(norm.get("occurred_at_is_synthetic", False)),
                 processing_timestamp=norm["processing_timestamp"],
                 inference_status=norm["inference_status"],
             )
@@ -1383,6 +1392,7 @@ def create_or_update_candidate_event(
     end_frame_index: int | None = None,
     timestamp_quality: str = TimestampQuality.LIVE_WALLCLOCK.value,
     occurred_at: datetime | None = None,
+    occurred_at_is_synthetic: bool = False,
     ended_at: datetime | None = None,
     snapshot_path: str | None = None,
     clip_path: str | None = None,
@@ -1482,6 +1492,7 @@ def create_or_update_candidate_event(
             clip_path=clip_path,
             metadata_json=dict(metadata_json or {}),
             occurred_at=occ,
+            occurred_at_is_synthetic=bool(occurred_at_is_synthetic),
             ended_at=end_dt,
             event_type=event_type[:64],
             origin=origin[:32],
@@ -1587,18 +1598,35 @@ def register_evidence_asset(
     if file_path is not None:
         dom, rel_key = classify_managed_file(Path(file_path))
         p_obj = Path(file_path).expanduser().resolve()
-        if file_size_bytes is None and p_obj.is_file():
-            file_size_bytes = p_obj.stat().st_size
         disp = display_name or p_obj.name
     elif storage_domain and storage_key:
         dom = storage_domain
         rel_key = validate_storage_key(storage_domain, storage_key)
         p_obj = resolve_managed_file(dom, rel_key)
-        if file_size_bytes is None and p_obj.is_file():
-            file_size_bytes = p_obj.stat().st_size
         disp = display_name or PurePosixPath(rel_key).name
     else:
         raise ValueError("register_evidence_asset requires file_path or (storage_domain, storage_key).")
+
+    from app.services.observations.integrity import (
+        INTEGRITY_UNVERIFIED,
+        INTEGRITY_VERIFIED_AT_WRITE,
+        compute_file_sha256,
+    )
+
+    provided_sha = sha256.strip().lower() if isinstance(sha256, str) and sha256.strip() else None
+    computed_sha: str | None = None
+    integrity_status = INTEGRITY_UNVERIFIED
+    integrity_verified_at: datetime | None = None
+    if p_obj.is_file():
+        computed_sha, actual_size = compute_file_sha256(p_obj)
+        file_size_bytes = actual_size
+        if provided_sha is not None and provided_sha != computed_sha:
+            raise ValueError(
+                "Provided sha256 does not match the actual managed evidence file digest."
+            )
+        integrity_status = INTEGRITY_VERIFIED_AT_WRITE
+        integrity_verified_at = utcnow()
+    effective_sha = computed_sha or provided_sha
 
     if mime_type is None:
         guessed, _ = mimetypes.guess_type(disp)
@@ -1611,8 +1639,14 @@ def register_evidence_asset(
         if existing is not None:
             if file_size_bytes is not None:
                 existing.file_size_bytes = int(file_size_bytes)
-            if sha256 and not existing.sha256:
-                existing.sha256 = sha256
+            if effective_sha:
+                if existing.sha256 and existing.sha256.strip().lower() != effective_sha:
+                    raise ValueError(
+                        "Existing evidence asset digest differs from current file digest on disk."
+                    )
+                existing.sha256 = effective_sha
+                existing.integrity_status = integrity_status
+                existing.integrity_verified_at = integrity_verified_at
             db.flush()
             return existing
 
@@ -1634,7 +1668,9 @@ def register_evidence_asset(
         storage_domain=dom,
         storage_key=rel_key,
         file_size_bytes=int(file_size_bytes) if file_size_bytes is not None else None,
-        sha256=sha256,
+        sha256=effective_sha,
+        integrity_status=integrity_status,
+        integrity_verified_at=integrity_verified_at,
         is_original=bool(is_original),
         parent_asset_id=parent_asset_id,
         source_id=source_id,
@@ -2021,6 +2057,7 @@ def ingest_completed_video_analysis_job(
     # Flatten frame detections for batched ingestion
     fw = int(job_record.resolution_width or 640)
     fh = int(job_record.resolution_height or 480)
+    is_synthetic_clock = media_source.recording_started_at is None
     base_anchor = media_source.recording_started_at or ensure_utc(
         job_record.started_at or job_record.created_at
     )
@@ -2054,6 +2091,7 @@ def ingest_completed_video_analysis_job(
                     "source_timestamp_s": f_ts,
                     "timestamp_quality": f_qual,
                     "observed_at": obs_dt,
+                    "occurred_at_is_synthetic": is_synthetic_clock,
                     "processing_timestamp": proc_ts,
                     "detection_ordinal": det_ord,
                 }
@@ -2257,6 +2295,7 @@ def ingest_completed_video_analysis_job(
                 end_frame_index=e_frm,
                 timestamp_quality=source_ts_quality,
                 occurred_at=ev_occ,
+                occurred_at_is_synthetic=is_synthetic_clock,
                 ended_at=ev_end,
                 detections=matching_dets,
                 tracks=uniq_tracks,
@@ -2711,6 +2750,7 @@ def serialize_detection(
         "timestamp_quality": det.timestamp_quality,
         "timestamp_uncertain": is_timestamp_uncertain(det.timestamp_quality),
         "observed_at": det.observed_at.isoformat() if det.observed_at else None,
+        "occurred_at_is_synthetic": bool(getattr(det, "occurred_at_is_synthetic", False)),
         "processing_timestamp": (
             det.processing_timestamp.isoformat() if det.processing_timestamp else None
         ),
@@ -2799,6 +2839,12 @@ def serialize_evidence_asset(asset: EvidenceAsset) -> dict[str, Any]:
         "content_url": f"/api/observations/evidence/{asset.id}/content",
         "file_size_bytes": asset.file_size_bytes,
         "sha256": asset.sha256,
+        "integrity_status": getattr(asset, "integrity_status", "UNVERIFIED"),
+        "integrity_verified_at": (
+            asset.integrity_verified_at.isoformat()
+            if getattr(asset, "integrity_verified_at", None) is not None
+            else None
+        ),
         "is_original": asset.is_original,
         "parent_asset_id": asset.parent_asset_id,
         "source_id": asset.source_id,
@@ -2922,6 +2968,8 @@ def serialize_event_summary(
         "timestamp_quality": ev.timestamp_quality,
         "timestamp_uncertain": is_timestamp_uncertain(ev.timestamp_quality),
         "occurred_at": stamp,
+        "occurred_at_is_synthetic": bool(getattr(ev, "occurred_at_is_synthetic", False)),
+        "legal_hold": bool(getattr(ev, "legal_hold", False)),
         "ended_at": ev.ended_at.isoformat() if ev.ended_at else None,
         "timestamp": stamp,
         "created_at": stamp,

@@ -289,11 +289,16 @@ function getCameraTone(
     return 'good';
   }
 
-  if (['connecting', 'starting'].includes(normalized)) {
+  if (['connecting', 'starting', 'degraded'].includes(normalized)) {
     return 'warn';
   }
 
-  if (['offline', 'error', 'failed'].includes(normalized)) {
+  if (
+    ['offline', 'error', 'failed', 'degraded_safety_detector_offline'].includes(
+      normalized,
+    ) ||
+    normalized.includes('degraded_safety')
+  ) {
     return 'bad';
   }
 
@@ -368,6 +373,9 @@ export default function LiveMonitor({
 
   const [error, setError] = useState('');
   const [streamError, setStreamError] = useState('');
+  const [detectorAlerts, setDetectorAlerts] = useState<
+    Record<string, { detector: string; cameraName: string; message: string; severity: string }>
+  >({});
 
   const [streamNonce, setStreamNonce] = useState(0);
   const [streamLoaded, setStreamLoaded] = useState(false);
@@ -883,6 +891,45 @@ export default function LiveMonitor({
 
           const message = payload as SocketMessage;
 
+          if (message.type === 'system.detector_failure') {
+            const detName = typeof message.detector === 'string' ? message.detector : 'detector';
+            const camKey = toCameraId(message.camera_id) || 'service';
+            const camName =
+              typeof message.camera_name === 'string' && message.camera_name
+                ? message.camera_name
+                : camKey;
+            const alertKey = `${camKey}:${detName}`;
+            const bannerText =
+              typeof message.banner === 'string' && message.banner
+                ? message.banner
+                : typeof message.error === 'string' && message.error
+                  ? `${detName} detector failure: ${message.error}`
+                  : `${detName} detector failure`;
+            setDetectorAlerts((prev) => ({
+              ...prev,
+              [alertKey]: {
+                detector: detName,
+                cameraName: camName,
+                message: bannerText,
+                severity: typeof message.severity === 'string' ? message.severity : 'critical',
+              },
+            }));
+            return;
+          }
+
+          if (message.type === 'system.detector_recovered') {
+            const detName = typeof message.detector === 'string' ? message.detector : 'detector';
+            const camKey = toCameraId(message.camera_id) || 'service';
+            const alertKey = `${camKey}:${detName}`;
+            setDetectorAlerts((prev) => {
+              if (!(alertKey in prev)) return prev;
+              const next = { ...prev };
+              delete next[alertKey];
+              return next;
+            });
+            return;
+          }
+
           if (message.type === 'event' || message.type === 'vehicle.watchlist') {
             const evCamId = toCameraId(message.camera_id);
             if (evCamId) {
@@ -1342,6 +1389,26 @@ export default function LiveMonitor({
         provenance={monitoring?.ai_provenance}
         vehicledinoEnabled={Boolean(monitoring?.ai_provenance?.vehicledino_enabled_by_policy)}
       />
+
+      {(monitoring?.detector_health?.safety_detector_degraded ||
+        activeCameras.some((cam) => cam.status === 'degraded_safety_detector_offline') ||
+        Object.keys(detectorAlerts).length > 0) && (
+        <Notice kind="error">
+          <div role="alert" aria-live="assertive">
+            <strong>
+              {monitoring?.detector_health?.degraded_banner ||
+                'Fire/Smoke detection unavailable — camera NOT monitored for fire'}
+            </strong>
+            {Object.values(detectorAlerts).length > 0 && (
+              <div style={{ marginTop: 4, fontSize: '0.88em' }}>
+                {Object.values(detectorAlerts)
+                  .map((a) => `${a.cameraName} [${a.detector}]: ${a.message}`)
+                  .join(' · ')}
+              </div>
+            )}
+          </div>
+        </Notice>
+      )}
 
       {error && (
         <Notice kind="error">

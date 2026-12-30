@@ -235,6 +235,63 @@ class VehicleIntelligenceSession:
         with self._lock:
             return self._start_worker_locked()
 
+    def _ensure_stage_loaded_locked(self, stage: str) -> bool:
+        """Dynamically load a disabled stage inside an already-running worker (AI-001)."""
+        key = str(stage or "").strip().lower()
+        if key == "vehicle_make_model" and not is_vehicledino_allowed():
+            return False
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        if self._proc.stdin is None or self._proc.stdout is None:
+            return False
+
+        stages_map = self._worker_meta.get("stages")
+        if not isinstance(stages_map, dict):
+            return False
+        stage_info = stages_map.get(key)
+        if isinstance(stage_info, dict) and stage_info.get("ready"):
+            return True
+
+        try:
+            self._proc.stdin.write(json.dumps({"cmd": "ensure_stage_loaded", "stage": key}) + "\n")
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+            if not line:
+                return False
+            resp = json.loads(line)
+            if isinstance(resp.get("stages"), dict):
+                self._worker_meta["stages"] = resp["stages"]
+            elif isinstance(resp.get("stage_info"), dict):
+                stages_map[key] = resp["stage_info"]
+            if not resp.get("ok") and resp.get("error"):
+                self._last_error = str(resp["error"])
+            return bool(resp.get("ok"))
+        except Exception as exc:
+            self._last_error = f"Vehicle AI worker ensure_stage_loaded error ({key}): {exc}"
+            logger.warning("Vehicle AI ensure_stage_loaded(%s) failed: %s", key, exc)
+            return False
+
+    def ensure_stage_loaded(self, stage: str) -> dict[str, Any]:
+        """Ensure the named vehicle worker stage is loaded, respecting AI containment policy."""
+        key = str(stage or "").strip().lower()
+        if key == "vehicle_make_model" and not is_vehicledino_allowed():
+            return {
+                "ok": False,
+                "stage": key,
+                "error": VEHICLEDINO_DISABLED_NOTICE,
+            }
+        with self._lock:
+            if not self._start_worker_locked():
+                return {"ok": False, "stage": key, "error": self._last_error}
+            ok = self._ensure_stage_loaded_locked(key)
+            stages = self._worker_meta.get("stages") or {}
+            return {
+                "ok": ok,
+                "stage": key,
+                "stage_info": stages.get(key) if isinstance(stages, dict) else None,
+                "error": None if ok else self._last_error,
+            }
+
     def unload(self) -> None:
         with self._lock:
             proc = self._proc
@@ -359,14 +416,31 @@ class VehicleIntelligenceSession:
                     }
                 )
 
+            eff_run_anpr = self._anpr_enabled if run_anpr is None else bool(run_anpr)
+            eff_run_attrs = self._attributes_enabled if run_attributes is None else bool(run_attributes)
             eff_run_mm = (
                 is_vehicledino_allowed()
                 and (self._make_model_enabled if run_make_model is None else bool(run_make_model))
             )
+
+            # AI-001: lazily load any requested stage that was explicitly disabled at worker startup.
+            stages_map = self._worker_meta.get("stages") if isinstance(self._worker_meta, dict) else None
+            if isinstance(stages_map, dict):
+                for stage_name, requested in (
+                    ("anpr", eff_run_anpr),
+                    ("vehicle_attributes", eff_run_attrs),
+                    ("vehicle_make_model", eff_run_mm),
+                ):
+                    if not requested:
+                        continue
+                    s_info = stages_map.get(stage_name)
+                    if isinstance(s_info, dict) and s_info.get("enabled") is False and not s_info.get("ready"):
+                        self._ensure_stage_loaded_locked(stage_name)
+
             request_payload = {
                 "cmd": "infer_crops",
-                "run_anpr": self._anpr_enabled if run_anpr is None else bool(run_anpr),
-                "run_attributes": self._attributes_enabled if run_attributes is None else bool(run_attributes),
+                "run_anpr": eff_run_anpr,
+                "run_attributes": eff_run_attrs,
                 "run_make_model": eff_run_mm,
                 "min_crop_width": self._min_crop_width,
                 "crops": encoded_crops,

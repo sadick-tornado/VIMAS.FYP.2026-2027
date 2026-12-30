@@ -1,51 +1,63 @@
 # Backup and Maintenance
 
-A complete recoverable VIMAS backup includes the **PostgreSQL database** (all 38 tables including persistent video-analysis batches/jobs, F01 site/camera inventory, F02 observations/events/reviews, F03 connectivity metadata, F05 regions, F09 health history, and F10 incident cases) together with the **runtime media directory (`data/`)** and **model weights (`models/weights/`)**.
+A complete recoverable VIMAS backup includes the **PostgreSQL database** (all 43 ORM tables including persistent video-analysis batches/jobs, F01 site/camera inventory, F02 observations/events/evidence/reviews, F03 connectivity metadata, F05 regions, F09 health history/leases, F10 incident cases, F11 vehicle sightings, hash-chained security audit logs, and `file_deletion_outbox`) together with **all managed runtime media directories under `data/`** (`uploads`, `snapshots`, `recordings`, `analysis`, and `evidence`) and **model weights (`models/weights/`)**.
 
-> Keep `.env` (specifically `APP_SECRET`) backed up separately in a secure secret store. Do not place `.env` inside an unencrypted backup archive; without the original `APP_SECRET`, encrypted F03/camera credentials cannot be decrypted after a restore.
+> **Secret Separation Rule:** Back up `.env` (`APP_SECRET` and `DEVICE_CREDENTIAL_KEY`) separately in an encrypted password manager or secret vault. Never store `.env` inside an unencrypted backup archive; without `DEVICE_CREDENTIAL_KEY` / `APP_SECRET`, encrypted F03/camera credentials cannot be decrypted after a restore.
 
 ---
 
 ## 1. Coordinated Backup & Restore Procedure
 
-Stop active monitoring and pause the persistent video-analysis queue (`POST /api/analysis/queue/pause`) or stop VIMAS cleanly (`./scripts/stop_linux.sh` / `scripts\stop_windows.ps1`) before snapshotting database and filesystem state together:
+Stop active monitoring and pause the persistent video-analysis queue (`POST /api/analysis/queue/pause`) or stop VIMAS cleanly (`./scripts/stop_linux.sh` / `scripts\stop_windows.ps1`) before snapshotting database and filesystem state together.
+
+Use the bundled coordinated backup script (produces PostgreSQL `--format=custom --blobs`, complete managed media archive covering `uploads`, `snapshots`, `recordings`, `analysis`, and `evidence`, and a `SHA256SUMS.txt` integrity manifest — while explicitly excluding `.env` and regenerable preview caches):
 
 ```bash
-# 1. PostgreSQL custom-format dump
-pg_dump --format=custom --file=vimas-backup-$(date +%F).dump vimas
-
-# 2. Archive runtime media (excluding ephemeral logs if desired)
-tar -czf vimas-media-$(date +%F).tar.gz \
-  data/uploads/sources \
-  data/uploads/analysis_output \
-  data/uploads/analysis_results \
-  data/snapshots \
-  data/recordings
+# Create & verify a coordinated backup bundle
+./scripts/backup_vimas.sh --output-dir ./backups --verify
 ```
 
-Note: `data/uploads/source_previews/` holds regenerable H.264 browser preview caches for legacy `.avi` sources and can be excluded to save space.
+To restore and verify into a clean PostgreSQL database:
 
 ```bash
-# Restore PostgreSQL into a clean target database first to verify integrity
-pg_restore --dbname=vimas --clean vimas-backup-YYYY-MM-DD.dump
+# 1. Verify SHA-256 manifest before restoring
+(cd ./backups/vimas-backup-YYYYMMDDTHHMMSSZ && sha256sum -c SHA256SUMS.txt)
 
-# Confirm schema matches current Alembic head (a93d4e7c2b15)
+# 2. Restore PostgreSQL into a clean target database
+pg_restore --dbname=vimas --clean --if-exists ./backups/vimas-backup-YYYYMMDDTHHMMSSZ/vimas-db-*.dump
+
+# 3. Extract managed media directories into STORAGE_DIR (./data)
+tar -xzf ./backups/vimas-backup-YYYYMMDDTHHMMSSZ/vimas-media-*.tar.gz -C ./data
+
+# 4. Confirm schema matches current Alembic head (a4e9d3b7c102) and zero schema drift
 cd ~/VIMAS/backend
-PYTHONPATH=. ../.venv/bin/alembic current
-PYTHONPATH=. ../.venv/bin/alembic upgrade head
+../.venv/bin/alembic current
+../.venv/bin/alembic upgrade head
+../.venv/bin/alembic check
+
+# 5. Verify evidence SHA-256 integrity after restore
+../.venv/bin/python -m app.cli backfill-evidence-hashes --dry-run --json
 ```
 
 ---
 
 ## 2. Persistence & Restart Behavior
 
-- **Survives Restarts (PostgreSQL-persisted):** Users, RBAC roles, F01 sites/areas/zones/camera inventory, model registry, persistent `video_analysis_batches` and `video_analysis_jobs` queue/history/reviews, F02 detections/tracks/events/evidence/reviews, F03 camera/recorder configs & encrypted credentials, F05 analytics regions, F09 health states/observations/incidents, F10 incident cases, and security audit/system logs.
-- **In-Process Transient State:** Active WebSocket client sockets, live RTSP decoder handles in `StreamSessionManager`, and in-flight worker subprocesses re-initialize cleanly on restart (queued analysis jobs resume automatically through the persistent FIFO worker).
+- **Survives Restarts (PostgreSQL-persisted):** Users, RBAC roles, site memberships, F01 sites/areas/zones/camera inventory, model registry, persistent `video_analysis_batches` and `video_analysis_jobs` queue/history/reviews, F02 detections/tracks/events/evidence/reviews, F03 camera/recorder configs & encrypted credentials, F05 analytics regions, F09 health states/observations/incidents/leases, F10 incident cases, F11 vehicle sightings, hash-chained `audit_logs`, and `file_deletion_outbox`.
+- **Crash-Safe File Deletion Outbox:** Pending post-commit deletions in `file_deletion_outbox` are automatically drained at startup (`python -m app.cli drain-file-outbox` for manual runs).
+- **In-Process Transient State:** Active WebSocket client sockets, live RTSP decoder handles in `StreamSessionManager`, and in-flight worker subprocesses re-initialize cleanly on restart.
 
 ---
 
-## 3. Ongoing Maintenance & Storage Hygiene
+## 3. Automated Data Retention & Legal Hold (`VIMAS-AUD-PRV-002`)
 
-- **Security Log Pruning:** `audit_logs` and `system_logs` retain 90 days by default and can be pruned by administrators via the UI (**Security Logs**) or `DELETE /api/security/logs/expired`.
-- **Media Retention Policy:** `RETENTION_DAYS` is stored in application settings, but automatic unattended deletion of video clips/snapshots is intentionally **not** enabled. Manage disk usage under `data/uploads`, `data/snapshots`, and `data/recordings` according to organizational retention policies, and verify backups before removing files.
-- **Pre-Upgrade Routine:** Always back up PostgreSQL + `data/`, inspect new Alembic migrations, run `./scripts/migrate.sh`, and verify `.venv/bin/pytest backend/tests -q` and `npm --prefix frontend run build` + `node --test --experimental-strip-types frontend/tests/*.test.ts`.
+- **Scheduled Retention Worker (`RetentionWorker`):** Runs automatically on an hourly schedule (`RETENTION_SWEEP_INTERVAL_SECONDS=3600`) coordinated across processes via the PostgreSQL/SQLite `worker_leases` table (`vimas_retention_worker`).
+- **Dynamic Policy Cutoffs:** Shortening `RETENTION_DAYS` / `recording.retention_days` (media, unheld events, completed analysis jobs, security logs) or `vehicle_retention_days` (F11 vehicle sightings + ref-counted vehicle crops, plate crops, and full-frame evidence) takes effect immediately on the next scheduled cycle rather than freezing old `expires_at` dates.
+- **F10 Legal Hold Protection:** Any `Event`, `VehicleSighting`, or `EvidenceAsset` with `legal_hold = true` — or linked via `case_source_links` to an F10 `IncidentCase` — is automatically exempt from retention deletion.
+- **Manual Dry-Run / Execution CLI:**
+  ```bash
+  cd ~/VIMAS/backend
+  ../.venv/bin/python -m app.cli run-retention-sweep --dry-run --json
+  ../.venv/bin/python -m app.cli run-retention-sweep --json
+  ```
+- **Pre-Upgrade Routine:** Always run `./scripts/backup_vimas.sh --verify`, inspect new Alembic migrations, run `./scripts/migrate.sh`, verify `alembic check` reports zero diffs, and run `.venv/bin/pytest backend/tests -q`.

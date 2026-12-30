@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 from typing import Any
 
@@ -286,65 +287,125 @@ def probe_video_metadata(path: Path, *, verify_decode: bool = True) -> dict[str,
 
 
 def extract_frame_pts_seconds(path: Path) -> list[float]:
-    """Extract sorted presentation timestamps (PTS in seconds) via FFprobe packet inspection.
+    """Extract sorted presentation timestamps (PTS in seconds) via the unified F02 timeline extractor.
 
-    Packet inspection does not decode pixels, running in <0.5s for typical videos while
-    providing true container PTS for VFR, AVI, MJPEG, and Indeo5 streams.
-    Returns an empty list if FFprobe is unavailable or timestamps are absent.
+    Delegates to ``extract_stream_pts_timeline()`` so ``analysis/media.py`` and
+    ``observations/timestamps.py`` always share identical start-time offset normalization
+    (VIMAS-AUD-DB-005).
     """
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe is None or not Path(path).is_file():
-        return []
+    from app.services.observations.timestamps import extract_stream_pts_timeline
 
-    try:
-        result = subprocess.run(
-            [
-                ffprobe,
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "packet=pts_time,dts_time",
-                "-of",
-                "csv=p=0",
-                str(path),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except Exception:
-        return []
-
-    if result.returncode != 0 or not result.stdout:
-        return []
-
+    timeline = extract_stream_pts_timeline(Path(path))
+    entries = timeline.get("entries") or []
     pts_values: list[float] = []
-    for raw_line in result.stdout.splitlines():
-        parts = [p.strip() for p in raw_line.split(",") if p.strip() and p.strip() != "N/A"]
-        if not parts:
-            continue
-        try:
-            val = float(parts[0])
-            if val >= 0.0:
-                pts_values.append(val)
-        except ValueError:
-            continue
-
-    if not pts_values:
-        return []
-
-    pts_values.sort()
-    # Normalize non-zero start_time offset if stream begins slightly above 0
-    if pts_values[0] > 0.5:
-        offset = pts_values[0]
-        pts_values = [max(0.0, v - offset) for v in pts_values]
+    last_val = 0.0
+    for item in entries:
+        ts = item.get("timestamp_s")
+        if ts is None:
+            pts_values.append(last_val)
+        else:
+            val = max(last_val, float(ts))
+            pts_values.append(val)
+            last_val = val
     return pts_values
+
+
+def _ebml_vint_size(n: int) -> bytes:
+    if n < 0x7F:
+        return bytes([0x80 | n])
+    if n < 0x3FFF:
+        return struct.pack(">H", 0x4000 | n)
+    if n < 0x1FFFFF:
+        return bytes([0x20 | (n >> 16), (n >> 8) & 0xFF, n & 0xFF])
+    return struct.pack(">I", 0x10000000 | n)
+
+
+def _ebml_element(eid: bytes, payload: bytes) -> bytes:
+    return eid + _ebml_vint_size(len(payload)) + payload
+
+
+def _ebml_uint(eid: bytes, val: int) -> bytes:
+    raw = val.to_bytes(max(1, (val.bit_length() + 7) // 8), "big")
+    return _ebml_element(eid, raw)
+
+
+class VfrMjpegMkvWriter:
+    """Streaming O(1)-memory Matroska (V_MJPEG) writer preserving exact 1-ms VFR timestamps.
+
+    Eliminates constant-FPS OpenCV ``VideoWriter`` timing drift on variable-frame-rate (VFR)
+    recordings before FFmpeg ``-fps_mode passthrough`` H.264 transcoding (VIMAS-AUD-DB-005).
+    """
+
+    def __init__(self, path: Path, width: int, height: int, *, jpeg_quality: int = 88) -> None:
+        self.path = Path(path)
+        self.width = int(width)
+        self.height = int(height)
+        self.jpeg_quality = int(jpeg_quality)
+        self._frame_count = 0
+        self._last_ts_ms = -1
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("wb")
+
+        ebml = _ebml_element(
+            b"\x1A\x45\xDF\xA3",
+            _ebml_uint(b"\x42\x86", 1)
+            + _ebml_uint(b"\x42\xF7", 1)
+            + _ebml_uint(b"\x42\xF2", 4)
+            + _ebml_uint(b"\x42\xF3", 8)
+            + _ebml_element(b"\x42\x82", b"matroska")
+            + _ebml_uint(b"\x42\x87", 4)
+            + _ebml_uint(b"\x42\x85", 2),
+        )
+        # Segment Info: TimestampScale = 1_000_000 ns (1 millisecond exact precision)
+        info = _ebml_element(b"\x15\x49\xA9\x66", _ebml_uint(b"\x2A\xD7\xB1", 1_000_000))
+        video = _ebml_element(
+            b"\xE0", _ebml_uint(b"\xB0", self.width) + _ebml_uint(b"\xBA", self.height)
+        )
+        track_entry = _ebml_element(
+            b"\xAE",
+            _ebml_uint(b"\xD7", 1)
+            + _ebml_uint(b"\x73\xC5", 1)
+            + _ebml_uint(b"\x83", 1)
+            + _ebml_element(b"\x86", b"V_MJPEG")
+            + video,
+        )
+        tracks = _ebml_element(b"\x16\x54\xAE\x6B", track_entry)
+
+        self._fh.write(ebml)
+        # Segment with streaming unknown size (0x01FFFFFFFFFFFFFF)
+        self._fh.write(b"\x18\x53\x80\x67\x01\xFF\xFF\xFF\xFF\xFF\xFF\xFF")
+        self._fh.write(info)
+        self._fh.write(tracks)
+
+    def write(self, frame: Any, timestamp_s: float | None = None) -> None:
+        if self._fh.closed:
+            return
+        import cv2
+
+        ok, buf = cv2.imencode(
+            ".jpg",
+            frame,
+            [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality],
+        )
+        if not ok:
+            return
+        if timestamp_s is None:
+            ts_ms = 0 if self._frame_count == 0 else self._last_ts_ms + 40
+        else:
+            ts_ms = max(0, int(round(float(timestamp_s) * 1000.0)))
+        if self._frame_count > 0 and ts_ms <= self._last_ts_ms:
+            ts_ms = self._last_ts_ms + 1
+        self._last_ts_ms = ts_ms
+        self._frame_count += 1
+        # SimpleBlock: track=1 (0x81), relative_ts=0 (int16), flags=0x80 (keyframe)
+        simple_block = _ebml_element(b"\xA3", b"\x81\x00\x00\x80" + buf.tobytes())
+        cluster = _ebml_element(b"\x1F\x43\xB6\x75", _ebml_uint(b"\xE7", ts_ms) + simple_block)
+        self._fh.write(cluster)
+
+    def release(self) -> None:
+        if not self._fh.closed:
+            self._fh.flush()
+            self._fh.close()
 
 
 def _transcode(
@@ -374,7 +435,7 @@ def _transcode(
         command.extend(["-map", "0:v:0", "-map", "0:a:0?"])
 
     if preserve_pts:
-        command.extend(["-fps_mode", "passthrough"])
+        command.extend(["-fps_mode", "passthrough", "-video_track_timescale", "10000"])
 
     command.extend(["-c:v", video_encoder])
 
@@ -491,8 +552,9 @@ def transcode_annotated_video(
     destination: Path,
     *,
     audio_source: Path | None = None,
+    preserve_pts: bool = True,
 ) -> None:
-    """Convert an OpenCV output file to an atomically published H.264 MP4 (retaining source audio when feasible)."""
+    """Convert an annotated working video to an atomically published H.264 MP4 preserving PTS/VFR."""
     ffmpeg, _, video_encoder = require_media_tools()
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_output = destination.with_name(
@@ -506,13 +568,21 @@ def transcode_annotated_video(
             ffmpeg,
             video_encoder,
             audio_source=audio_source,
+            preserve_pts=preserve_pts,
         )
         temporary_output.replace(destination)
     except VideoNormalizationError:
         if audio_source is not None:
             # Retry without audio muxing if source audio codec/duration caused mux error
             try:
-                _transcode(source, temporary_output, ffmpeg, video_encoder, audio_source=None)
+                _transcode(
+                    source,
+                    temporary_output,
+                    ffmpeg,
+                    video_encoder,
+                    audio_source=None,
+                    preserve_pts=preserve_pts,
+                )
                 temporary_output.replace(destination)
                 return
             finally:
